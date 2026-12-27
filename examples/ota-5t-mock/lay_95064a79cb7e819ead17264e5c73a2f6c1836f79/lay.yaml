@@ -1,0 +1,10 @@
+kind: laylark
+language: laylark_0_2
+uses:
+  pdk: external
+cells:
+  main.lyk:ota_5t: {tech: Tech, ifc: ifc_22f0a7346c98a04d61d5ed327883fd80014654a7, ckt: ckt_18cda3144850e9bbc542b6b522ff85e781fef884}
+entries:
+  main.lyk:main: {tech: Tech, netlists: {sch: ckt_18cda3144850e9bbc542b6b522ff85e781fef884}}
+techmap:
+  Tech: {abstract: false, source: {slot: pdk, path: tech.lyk}, bases: [BaseTech]}

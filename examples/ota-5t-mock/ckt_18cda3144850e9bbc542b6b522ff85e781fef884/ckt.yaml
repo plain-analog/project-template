@@ -1,0 +1,6 @@
+ifc: ifc_22f0a7346c98a04d61d5ed327883fd80014654a7
+subckt: ota_5t
+form: transistor
+process: mock180
+files:
+  netlist: [ota_5t.sp]

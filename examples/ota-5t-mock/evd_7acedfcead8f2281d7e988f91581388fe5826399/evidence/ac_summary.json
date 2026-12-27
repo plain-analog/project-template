@@ -1,0 +1,13 @@
+{
+  "plots_parsed": [
+    "AC Analysis",
+    "Operating Point"
+  ],
+  "metrics": {
+    "dc_gain_db": 43.5766,
+    "ugbw_hz": 52035272.23,
+    "phase_margin_deg": 82.705,
+    "idd_a": 3.93886508101722e-05,
+    "vout_dc_v": 0.90191
+  }
+}

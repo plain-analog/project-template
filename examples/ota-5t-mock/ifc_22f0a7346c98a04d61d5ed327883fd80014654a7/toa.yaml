@@ -1,0 +1,6 @@
+toa: 1
+type: ifc
+title: Five-transistor differential OTA interface
+description: Single-ended-output 5T CMOS operational transconductance amplifier targeting mock180.
+tags: [ota, amplifier, analog, mock180]
+license: MIT

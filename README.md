@@ -1,0 +1,67 @@
+# PlainAnalog Project Template
+
+A plain-text, AI-native analog and mixed-signal (AMS) IC project template built around independent open formats ([**TOA 0.3**](https://true-openaccess.github.io/toa/), [**RNL 0.4**](https://rich-netlist.github.io/rnl/), [**Laylark 0.2**](https://layout-lark.github.io/laylark/)) and swappable open or remote execution engines (`ngspice`, `pa-verify`, [**Seancer**](https://many-question.github.io/seancer/), or custom runners). Laylark 0.2 (`.lyk`) handles layout authoring and GDSII generation, while `pa-verify` (powered underneath by headless KLayout; swappable with Calibre, Magic, or Netgen) handles headless DRC/LVS physical verification.
+
+> **Adopt at Any Layer:** PlainAnalog is a composable workflow proposal, not a monolithic EDA lock-in. Click **Use this template** to adopt the complete `G0`–`G5` workflow, or copy only the pieces you need—just `AGENTS.md` + `docs/`, just the TOA library structure, just RNL schematics, or just Laylark layout generators.
+
+## Repository Layout
+
+```text
+.
+├── .gitattributes              # Mandatory `* -text` for deterministic TOA hashing
+├── .gitignore                  # Excludes runs/, local handoffs, waveforms, secrets
+├── AGENTS.md                   # Concise (<150 lines) AI agent entrypoint & redlines
+├── PROJECT_BRIEF.md            # Target specs, architecture, and decision log
+├── project.yaml                # Project metadata, PDK binding, execution backends
+├── STATE.yaml                  # Machine-readable G0–G5 gate & track state
+├── docs/
+│   ├── 00-toolchain-and-setup.md
+│   ├── 01-pdk-and-devices.md
+│   ├── 02-multi-session-workflow.md
+│   ├── 03-stage-gates-and-guardrails.md
+│   └── 04-review-and-reporting.md
+├── specs/targets.yaml          # Structured target specification table
+├── models/                     # Behavioral models & system budgets (G1)
+├── toa-lib/                    # Project TOA 0.3 design objects (ifc/ckt/tbn/tpl/lay/evd)
+├── reports/                    # Evidence-backed spec comparison & audit reports
+├── scripts/
+│   ├── check_project.py        # Self-check for repo hygiene, schemas, TOA, and RNL
+│   └── run_flow.py             # Thin execution runner reading project.yaml
+└── examples/ota-5t-mock/       # Complete 5-transistor OTA reference example (mock180)
+```
+
+## Quick Start
+
+1. **Install the PlainAnalog toolchain** using [`plain-analog/tools`](https://github.com/plain-analog/tools) (installs core tools, `ngspice`, `pa-verify`, and `mock180` automatically with zero overrides):
+   ```sh
+   ./install.sh                                                  # Linux/macOS (Windows: .\install.ps1)
+   # Or invoke bootstrap.py directly:
+   python /path/to/plain-analog-tools/bootstrap.py install --profile minimal
+   python /path/to/plain-analog-tools/bootstrap.py doctor --json
+   ```
+2. **Verify this repository**:
+   ```sh
+   python scripts/check_project.py
+   ```
+3. **Inspect the sealed reference 5T-OTA example (`examples/ota-5t-mock/`)**:
+   ```sh
+   toa --offline --no-workspace verify --types --json examples/ota-5t-mock
+   rnl check examples/ota-5t-mock/ckt_18cda3144850e9bbc542b6b522ff85e781fef884/ota_5t.sp
+   ```
+4. **Customize for your project**:
+   - Edit `project.yaml`, `PROJECT_BRIEF.md`, and `specs/targets.yaml`.
+   - Start at gate `G0` in `STATE.yaml` and point your AI coding agent at `AGENTS.md`.
+   - When adding your first TOA object under `toa-lib/`, remove `toa-lib/.gitkeep`. Never place dotfiles inside any TOA object directory.
+
+## Mounting an External PDK or Remote Backend
+
+By default, `project.yaml` targets the clean-room MIT **`mock180`** reference PDK (one of 7 full-stack synthetic mock PDKs in `plain-analog/pdks`: `mini`, `mock180`, `mock130`, `mock90`, `mock65`, `mock40`, `mock28`) with local `ngspice` simulation and `pa-verify` headless DRC/LVS verification. To switch to a local read-only foundry or open-source PDK and/or a remote execution cluster:
+
+1. Set `pdk.id` and uncomment `pdk.path` in `project.yaml` (or map external model/device files in your local untracked `workspace.source.jsonl`).
+2. Switch `execution.simulator`, `execution.drc`, `execution.lvs`, or `execution.pex` to `seancer` or `custom`.
+3. Never commit external PDK files, private server addresses, credentials, `workspace.source.jsonl`, `toa-run.json`, or `eval-config.json` into Git. See [docs/00-toolchain-and-setup.md](docs/00-toolchain-and-setup.md) and [docs/01-pdk-and-devices.md](docs/01-pdk-and-devices.md).
+
+## License
+
+- Code, scripts, configuration templates, and the `examples/ota-5t-mock/` reference design are licensed under the [MIT License](LICENSE).
+- Documentation files (`README.md`, `AGENTS.md`, `PROJECT_BRIEF.md`, and `docs/*.md`) are licensed under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/).

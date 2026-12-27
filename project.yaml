@@ -1,0 +1,81 @@
+schema: plain-analog-project/1
+name: my-analog-project
+title: Analog IC Design Project
+version: "0.1.0"
+
+toolchain:
+  toa: "0.3.1"
+  rnl: "0.7.0"
+  laylark: "0.2"
+  # Optional override; defaults to $PLAIN_ANALOG_HOME or ~/.plain-analog
+  prefix: ""
+
+pdk:
+  id: mock180
+  # placeholder | release — placeholder PDKs (mini, mock180..mock28) mount with
+  # Laylark root maturity="placeholder" and do not force --production.
+  maturity: placeholder
+  # Optional read-only path to an external local PDK pack conforming to
+  # plain-analog-pdk/1 (or a local private PDK directory mounted out-of-tree).
+  # Leave empty to resolve from <toolchain.prefix>/pdks/<id> or ../pdks/<id>.
+  # Never commit proprietary PDK files or secrets into this repository.
+  path: ""
+  corners:
+    nominal: tt
+    sweep: [tt, ss, ff]
+  temperatures_c:
+    nominal: 27
+    sweep: [-40, 27, 125]
+
+execution:
+  # Supported backends: ngspice | pa-verify | magic | netgen | seancer | custom
+  # (legacy `klayout` also remains accepted for backwards compatibility)
+  simulator:
+    backend: ngspice
+    command: ngspice
+    flags: ["-b"]
+  drc:
+    backend: pa-verify
+    command: pa-verify
+    flags: []
+  lvs:
+    backend: pa-verify
+    command: pa-verify
+    flags: []
+  pex:
+    backend: custom
+    command: ""
+    flags: []
+
+# Example configuration for an external read-only PDK and remote Seancer backend:
+# pdk:
+#   id: external-foundry-pdk
+#   maturity: release
+#   path: /readonly/pdks/external-foundry-pdk
+# execution:
+#   simulator:
+#     backend: seancer
+#     command: seancer
+#     job_type: sim.spectre@1
+#   drc:
+#     backend: seancer
+#     command: seancer
+#     job_type: layout.calibre-drc@1
+#   lvs:
+#     backend: seancer
+#     command: seancer
+#     job_type: layout.calibre-lvs@1
+#     format: cdl
+#     # Optional declarative macro->primitive LVS map (auto-checks verification/lvs/device_map.json):
+#     device_map: ""
+#   pex:
+#     backend: seancer
+#     command: seancer
+#     job_type: layout.calibre-pex@1
+
+paths:
+  toa_lib: toa-lib
+  specs: specs/targets.yaml
+  models: models
+  reports: reports
+  runs: runs

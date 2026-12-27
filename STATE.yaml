@@ -1,0 +1,78 @@
+schema: plain-analog-state/1
+project: my-analog-project
+current_gate: G0
+updated_at: "2026-01-01"
+
+gates:
+  G0:
+    name: Brief and PDK Alignment
+    status: in_progress
+    exit_criteria:
+      - PROJECT_BRIEF.md and specs/targets.yaml reviewed with human owner
+      - bootstrap.py doctor --json reports ok=true
+      - scripts/check_project.py passes with 0 errors
+      - PDK devices, corners, and W/L/nf conventions verified from pdk.json
+  G1:
+    name: Behavioral Model and Frozen Interfaces
+    status: pending
+    exit_criteria:
+      - System budget and behavioral models documented under models/
+      - All block and top-level TOA ifc objects sealed and verified
+  G2:
+    name: Block Pre-Sim and RNL Schematics
+    status: pending
+    exit_criteria:
+      - Transistor-level ckt objects contain zero ideal DUT devices
+      - All block netlists pass rnl check with 0 errors, 0 violations, 0 warnings
+      - Nominal and corner pre-sim evd records sealed per block
+  G3:
+    name: Top-Level Pre-Sim PVT and Monte Carlo
+    status: pending
+    exit_criteria:
+      - Top-level composition ckt sealed and verified
+      - Full PVT corner sweep and Monte Carlo evd records sealed
+      - Spec comparison table shows margin against specs/targets.yaml
+  G4:
+    name: Laylark Layout Intent and Physical Verification
+    status: pending
+    exit_criteria:
+      - All lay objects sealed and built with --check-level full --fail-on violation,unchecked
+      - Offline laylark assert replay passes with 0 violations and 0 unchecked
+      - Official DRC and LVS signoff pass cleanly on final GDS
+  G5:
+    name: PEX Post-Sim and Evidence Signoff
+    status: pending
+    exit_criteria:
+      - Parasitic-extracted post-sim evd records sealed across critical corners
+      - toa evd compare pre- vs post-layout regression reviewed
+      - Final evidence-backed report written under reports/
+      - toa source --publish ... -n disclosure preview approved by human
+
+tracks:
+  coordinator:
+    owner: main-session
+    scope: STATE.yaml, PROJECT_BRIEF.md, gate signoff, review triage
+    status: active
+  architecture:
+    owner: unassigned
+    scope: models/, specs/, TOA ifc contracts
+    status: pending
+  frontend:
+    owner: unassigned
+    scope: toa-lib/ ckt + RNL schematics, tbn, tpl, pre-sim evd
+    status: pending
+  backend:
+    owner: unassigned
+    scope: toa-lib/ lay (Laylark 0.2), DRC/LVS/PEX, post-sim evd
+    status: pending
+
+sealed_objects:
+  ifc: []
+  ckt: []
+  tbn: []
+  tpl: []
+  lay: []
+  evd: []
+
+triage_log: []
+open_risks: []

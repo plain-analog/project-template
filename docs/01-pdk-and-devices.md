@@ -1,0 +1,52 @@
+# 01 — PDK Inspection, Devices, and Parameter Discipline
+
+Every transistor dimension, corner name, layer number, and physical rule must come from the active PDK contract—never from memory or assumptions carried over from another process node.
+
+## 1. Inspecting a `plain-analog-pdk/1` Pack
+
+Every PlainAnalog PDK pack follows the `plain-analog-pdk/1` layout:
+
+```text
+<pdk-id>/
+  pdk.json                  # Machine-readable stack, units, corners, tool paths
+  devices.csv               # Device catalog: cell, model, terminals, W/L bounds
+  SHA256SUMS                # Integrity checksums for pack verification
+  frontend/{models,callbacks,symbols}/
+  backend/{laylark,styles,samples}/
+  verification/{drc,lvs,pex}/
+```
+
+During **G0**, inspect the active PDK before writing any circuit or layout code:
+
+```sh
+python /path/to/plain-analog-pdks/pdk.py list --json
+python /path/to/plain-analog-pdks/pdk.py show <pdk-id>
+python /path/to/plain-analog-pdks/pdk.py device <pdk-id> nmos --json
+python /path/to/plain-analog-pdks/pdk.py check <pdk-id> --hashes --json
+```
+
+When mounting an external read-only PDK via `pdk.path` in `project.yaml` that does not yet wrap a `pdk.json`, document its verified model file names, section names, terminal order, `W/L/nf` convention, `dbu`/`grid`, and layer table inside `PROJECT_BRIEF.md` (without committing proprietary PDK files or NDA-protected numbers into a public repository).
+
+## 2. Parameter-Callback Discipline
+
+- **Never fabricate derived device parameters.** Do not guess `ad`, `as`, `pd`, `ps`, `nrd`, `nrs`, `sa`, `sb`, or stress/LOD parameters when a PDK provides callbacks (`frontend/callbacks/`) or a subcircuit wrapper that computes them from `(w, l, nf, m)`.
+- **Stay inside legal characterization bounds.** Check `devices.csv` and model binning limits (`Wmin`/`Wmax`, `Lmin`/`Lmax`, integer `nf >= 1`, `m >= 1`) before running sizing sweeps. Dimensions outside model bins silently extrapolate invalid physics.
+- **Snap physical dimensions to the manufacturing grid.** In Laylark 0.2, snap computed coordinates, widths, and pitches with `round(x, GRID)`, `floor(x, GRID)`, or `ceil(x, GRID)` (using exact rational `num`, never `float`).
+
+## 3. `W / L / nf` Width-Per-Finger vs Total-Width Verification Rule
+
+One of the highest-frequency analog design bugs across simulators and PDKs is a factor-of-`nf` mismatch between schematic netlists and layout PCells. Enforce this four-step check on every PDK at **G0** and on every block at **G2** and **G4**:
+
+1. **Check the SPICE model / subcircuit convention**: Does the model card or device wrapper interpret `w` as **total width** (`W_total = w`, finger width `= w / nf`) or **width per finger** (`w_finger = w`, total width `= w * nf`)?
+2. **Check the Laylark PCell signature**: Does `tech.nmos(w, l, nf=1, ...)` expect total width or per-finger width, and how does it annotate the `device(...)` record?
+3. **Check the LVS extraction deck**: Verify how `verification/lvs/` sums parallel fingers (`nf`) and multipliers (`m`) when comparing extracted GDS against the assembled netlist.
+4. **Enforce with assertions and LVS**:
+   - Document the verified `W / L / nf` mapping explicitly in `PROJECT_BRIEF.md`. For example, **`mock180`** (and the other MIT OpenPDK mock packs `mini`, `mock130`–`mock28`) follows the OpenPDK convention where `Tech.nch(w, l, nf)` / `Tech.pch(w, l, nf)` take **`w` = total width** (whereas `Tech.NMOS(w, l, nf)` / `Tech.PMOS(w, l, nf)` accept width per finger), and `pa-verify lvs` on `mock180` verifies flat single-finger SPICE devices (`w=... l=...`) directly against extracted gate rectangles.
+   - Use Laylark `assert_param_match(...)` against the bound logical netlist (`netlist("sch")`) during **G4**, and confirm zero parameter mismatches in official LVS.
+
+## 4. Metal-Stack & Layer Alignment Rule
+
+- **Match `dbu` and `grid` exactly**: Bind `@entry(tech=..., dbu=Tech.dbu, grid=Tech.grid)` from the PDK class (for example, `mock180` uses `1P4M`, `dbu = 1 * nm`, `grid = 5 * nm`, `vdd = 1.8 V`, with `maturity: "placeholder"`).
+- **Abstract layers in portable cells**: Define an `@abstract` `BaseTech` interface declaring logical layers (`l_m1`, `l_m2`, `l_m3`, `l_m4`, etc.) and device methods (`nch`, `pch`, `rpoly`, `mom`, `via`, `tap`). Keep raw GDS `(layer, datatype)` numbers strictly inside the concrete PDK implementation class, never hardcoded inside reusable circuit layout cells.
+- **Declare connectivity and pin layers cleanly**: Every conductor layer used with `net=` or `pin(...)` must appear in the concrete class's `connectivity(conductors=[...], connect=[...], pin_map={...})` table so Laylark emits zero `warning:unmodeled-connectivity-layer` warnings and `assert_connected` / `assert_isolated` reflect true electrical continuity.
+- **Verify pin, well, and bulk taps against LVS**: Confirm whether the LVS deck expects port text labels on metal drawing layers (for example `mock180` reads GDS text directly on `M1`–`M4`, written via `place(pin(net, layer=t.l_m2, shape=pad), render_pin=False)` + `place(text(..., net), layer=t.l_m2)`) or dedicated pin layers, and include physical substrate/well taps (`t.tap(False)` tied to `vss`, `t.tap(True)` tied to `vdd` inside a continuous `l_nw` well) so physical bulk extraction matches schematic `B` terminals.

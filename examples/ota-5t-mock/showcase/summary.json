@@ -1,0 +1,190 @@
+{
+  "schema": "plain-analog-showcase-summary/1",
+  "example": "ota-5t-mock",
+  "title": "Five-Transistor Differential OTA (mock180 1P4M)",
+  "pdk": {
+    "id": "mock180",
+    "version": "0.1.0",
+    "maturity": "placeholder",
+    "stack": "1P4M",
+    "dbu_nm": 1,
+    "grid_nm": 5,
+    "nominal_vdd_v": 1.8
+  },
+  "toolchain": {
+    "toa": "0.3.1",
+    "rnl": "0.7.0",
+    "laylark": "0.2",
+    "ngspice": "47",
+    "klayout_py": "0.30.14"
+  },
+  "sealed_objects": {
+    "ifc": "ifc_22f0a7346c98a04d61d5ed327883fd80014654a7",
+    "ckt": "ckt_18cda3144850e9bbc542b6b522ff85e781fef884",
+    "tbn": "tbn_613d9beba0ffde63578d68bfd7a6a91e418f22cd",
+    "tpl": "tpl_04f02313aa0b00dc8753c173a07457856e72bc74",
+    "lay": "lay_95064a79cb7e819ead17264e5c73a2f6c1836f79",
+    "evd": {
+      "tt": "evd_e58b65e00008f4fef883a2c93b86ba2756bbadf2",
+      "ss": "evd_8d1d8ec87751b0db4124b0be773149586cdc5c86",
+      "ff": "evd_7acedfcead8f2281d7e988f91581388fe5826399"
+    }
+  },
+  "conditions": {
+    "vdd_v": 1.8,
+    "vcm_v": 0.9,
+    "ibias_a": 4.0e-5,
+    "cload_f": 1.0e-12
+  },
+  "targets": {
+    "dc_gain_db_min": 30.0,
+    "ugbw_hz_min": 2.0e7,
+    "phase_margin_deg_min": 60.0,
+    "idd_a_max": 1.0e-4,
+    "vout_dc_v_range": [0.4, 1.4]
+  },
+  "simulation_corners": {
+    "tt": {
+      "test": "ac_op/tt/nom",
+      "corner": "tt",
+      "temp_c": 27,
+      "evd": "evd_e58b65e00008f4fef883a2c93b86ba2756bbadf2",
+      "dc_gain_db": 43.7006,
+      "ugbw_hz": 48073689.81,
+      "ugbw_mhz": 48.07,
+      "phase_margin_deg": 82.397,
+      "idd_a": 3.883012e-5,
+      "idd_ua": 38.83,
+      "vout_dc_v": 0.901443,
+      "pass": true
+    },
+    "ss": {
+      "test": "ac_op/ss/nom",
+      "corner": "ss",
+      "temp_c": 27,
+      "evd": "evd_8d1d8ec87751b0db4124b0be773149586cdc5c86",
+      "dc_gain_db": 43.7334,
+      "ugbw_hz": 42815699.54,
+      "ugbw_mhz": 42.82,
+      "phase_margin_deg": 81.872,
+      "idd_a": 3.715965e-5,
+      "idd_ua": 37.16,
+      "vout_dc_v": 0.900963,
+      "pass": true
+    },
+    "ff": {
+      "test": "ac_op/ff/nom",
+      "corner": "ff",
+      "temp_c": 27,
+      "evd": "evd_7acedfcead8f2281d7e988f91581388fe5826399",
+      "dc_gain_db": 43.5766,
+      "ugbw_hz": 52035272.23,
+      "ugbw_mhz": 52.04,
+      "phase_margin_deg": 82.705,
+      "idd_a": 3.938865e-5,
+      "idd_ua": 39.39,
+      "vout_dc_v": 0.90191,
+      "pass": true
+    }
+  },
+  "pvt_extremes": {
+    "ss_cold": {
+      "test": "ac_op/ss/cold",
+      "corner": "ss",
+      "temp_c": -40,
+      "dc_gain_db": 43.7024,
+      "ugbw_hz": 52130562.79,
+      "ugbw_mhz": 52.13,
+      "phase_margin_deg": 82.41,
+      "idd_ua": 38.32,
+      "vout_dc_v": 0.901176,
+      "pass": true
+    },
+    "ss_hot": {
+      "test": "ac_op/ss/hot",
+      "corner": "ss",
+      "temp_c": 125,
+      "dc_gain_db": 43.6582,
+      "ugbw_hz": 32422477.11,
+      "ugbw_mhz": 32.42,
+      "phase_margin_deg": 81.286,
+      "idd_ua": 33.65,
+      "vout_dc_v": 0.900723,
+      "pass": true
+    },
+    "ff_cold": {
+      "test": "ac_op/ff/cold",
+      "corner": "ff",
+      "temp_c": -40,
+      "dc_gain_db": 43.542,
+      "ugbw_hz": 62093682.55,
+      "ugbw_mhz": 62.09,
+      "phase_margin_deg": 82.958,
+      "idd_ua": 39.47,
+      "vout_dc_v": 0.902111,
+      "pass": true
+    },
+    "ff_hot": {
+      "test": "ac_op/ff/hot",
+      "corner": "ff",
+      "temp_c": 125,
+      "dc_gain_db": 43.3565,
+      "ugbw_hz": 41553245.18,
+      "ugbw_mhz": 41.55,
+      "phase_margin_deg": 82.511,
+      "idd_ua": 39.08,
+      "vout_dc_v": 0.901675,
+      "pass": true
+    }
+  },
+  "verification": {
+    "rnl": {
+      "errors": 0,
+      "violations": 0,
+      "warnings": 0,
+      "hints": 1
+    },
+    "laylark": {
+      "check_level": "full",
+      "completed": true,
+      "satisfied": 49,
+      "violation": 0,
+      "unchecked": 0,
+      "waived": 0,
+      "skipped_subcell_assertions": 0,
+      "covered_classes": [
+        "connected",
+        "count",
+        "isolated",
+        "param_match",
+        "space",
+        "symmetric",
+        "width"
+      ]
+    },
+    "drc": {
+      "engine": "klayout-py 0.30.14",
+      "ok": true,
+      "rules_checked": 48,
+      "total_violations": 0
+    },
+    "lvs": {
+      "engine": "klayout-py 0.30.14",
+      "ok": true,
+      "verdict": "MATCH",
+      "top_cell": "ota_5t",
+      "ports": 6,
+      "schematic_devices": 5,
+      "extracted_devices": 5,
+      "models": {
+        "nch": 3,
+        "pch": 2
+      }
+    }
+  },
+  "showcase_assets": {
+    "rnl_svg": "ota_5t_rnl.svg",
+    "laylark_png": "ota_5t_laylark.png",
+    "summary_json": "summary.json"
+  }
+}

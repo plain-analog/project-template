@@ -1,0 +1,41 @@
+schema: plain-analog-targets/1
+block: ota-5t
+description: Example target specification table for a 5-transistor differential OTA
+conditions:
+  vdd_v: 1.8
+  load_cap_f: 1.0e-12
+  corners: [tt, ss, ff]
+  temperatures_c: [-40, 27, 125]
+
+metrics:
+  dc_gain_db:
+    unit: dB
+    min: 30.0
+    better: higher
+    priority: must
+    description: Low-frequency open-loop voltage gain
+  ugbw_hz:
+    unit: Hz
+    min: 2.0e+7
+    better: higher
+    priority: must
+    description: Unity-gain bandwidth at specified capacitive load
+  phase_margin_deg:
+    unit: deg
+    min: 60.0
+    better: higher
+    priority: must
+    description: Phase margin at unity-gain frequency
+  idd_a:
+    unit: A
+    max: 1.0e-4
+    better: lower
+    priority: target
+    description: Total quiescent supply current
+  vout_dc_v:
+    unit: V
+    min: 0.4
+    max: 1.4
+    better: none
+    priority: must
+    description: DC output operating point within linear region

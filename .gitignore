@@ -1,0 +1,69 @@
+# Local simulation, layout, and verification run directories
+runs/
+out/
+build/
+tmp/
+.toa-tmp-*
+
+# Machine-local TOA & Laylark handoff files (contain absolute local paths)
+workspace.source.jsonl
+toa-run.json
+eval-config.json
+library.rnl.json
+
+# Raw simulation waveforms and large binary archives
+*.raw
+*.raw.bin
+*.tar.gz
+*.psf
+*.psf.gz
+*.psfascii
+*.nut
+*.nutascii
+*.vcd
+*.wdb
+*.fsdb
+*.tr0
+*.ac0
+*.dc0
+*.log
+*.spice.out
+
+# Generated layout binaries outside versioned sources
+*.gds
+*.gds2
+*.oas
+*.drc.rdb
+*.lvs.ldb
+*.lvs.rep
+*.pex.sp
+
+# Local Python & tool caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+.cache/
+
+# Local secrets, credentials, and private execution configs
+.env
+.env.*
+*.key
+*.pem
+*.p12
+credentials.*
+*secret*
+*token*
+seancer.toml
+seancer.local.toml
+
+# Editor and OS artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

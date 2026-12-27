@@ -1,0 +1,10 @@
+toa: 1
+type: lay
+title: Five-transistor differential OTA layout (mock180)
+description: Symmetric Laylark 0.2 layout generator for ota_5t bound to the external mock180 PDK placeholder slot with full schematic parameter, symmetry, connectivity, and DRC/LVS verification.
+tags: [ota, layout, laylark, mock180]
+license: MIT
+dependencies:
+  toa:
+  - ifc_22f0a7346c98a04d61d5ed327883fd80014654a7
+  - ckt_18cda3144850e9bbc542b6b522ff85e781fef884

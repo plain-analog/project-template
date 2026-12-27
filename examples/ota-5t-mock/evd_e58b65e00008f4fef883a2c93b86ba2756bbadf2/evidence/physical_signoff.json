@@ -1,0 +1,59 @@
+{
+  "schema": "plain-analog-physical-signoff/1",
+  "pdk": {
+    "id": "mock180",
+    "version": "0.1.0",
+    "maturity": "placeholder"
+  },
+  "ckt": "ckt_18cda3144850e9bbc542b6b522ff85e781fef884",
+  "lay": "lay_95064a79cb7e819ead17264e5c73a2f6c1836f79",
+  "top_cell": "ota_5t",
+  "laylark": {
+    "check_level": "full",
+    "completed": true,
+    "state_counts": {
+      "satisfied": 49,
+      "unchecked": 0,
+      "violation": 0,
+      "waived": 0
+    },
+    "skipped_subcell_assertions": 0,
+    "covered_classes": [
+      "connected",
+      "count",
+      "isolated",
+      "param_match",
+      "space",
+      "symmetric",
+      "width"
+    ]
+  },
+  "drc": {
+    "engine": "klayout-py 0.30.14",
+    "ok": true,
+    "rules_checked": 48,
+    "total_violations": 0
+  },
+  "lvs": {
+    "engine": "klayout-py 0.30.14",
+    "ok": true,
+    "top": "ota_5t",
+    "ports": [
+      "inn",
+      "inp",
+      "out",
+      "vbias",
+      "vdd",
+      "vss"
+    ],
+    "models": [
+      "nch",
+      "nch",
+      "nch",
+      "pch",
+      "pch"
+    ],
+    "schematic_devices": 5,
+    "extracted_devices": 5
+  }
+}

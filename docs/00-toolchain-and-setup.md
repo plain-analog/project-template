@@ -1,0 +1,136 @@
+# 00 — Toolchain, Formats, and Setup
+
+This document defines the composable plain-text toolchain, single-source-of-truth rules, exact CLI invocations, and procedures for mounting external PDKs or remote execution backends.
+
+## 1. Composable Plain-Text Chain
+
+PlainAnalog links independent open formats rather than a monolithic binary database:
+
+| Layer | Format / Tool | Role |
+| --- | --- | --- |
+| Library & Provenance | [**TOA 0.3**](https://true-openaccess.github.io/toa/) (`toa 0.3.1` + 9 type tools · [`true-openaccess/toa`](https://github.com/true-openaccess/toa)) | Content-addressed objects (`ifc`, `ckt`, `tbn`, `tpl`, `evd`, `adp`, `doc`, `lib`, `lay`) and reproducible handoffs (`toa-run.json`) |
+| Schematic Annotation | [**RNL 0.4**](https://rich-netlist.github.io/rnl/) (`rnl 0.7.0` · [`rich-netlist/rnl`](https://github.com/rich-netlist/rnl)) | Schematic symbols, `@AS` circuit semantics, placement, and routing stored inside SPICE/Spectre netlist comments |
+| Layout Generation | [**Laylark 0.2**](https://layout-lark.github.io/laylark/) (`laylark 0.2.0` · [`layout-lark/laylark`](https://github.com/layout-lark/laylark)) | Layout authoring tool (`.lyk`): deterministic rational-coordinate generators, GDSII export, design-intent assertions, and headless PNG/SVG rendering |
+| Execution Engines | `ngspice` (47+), `pa-verify` (open headless DRC/LVS CLI powered by headless KLayout), [**Seancer**](https://many-question.github.io/seancer/) (`0.2.0` · [`many-question/seancer`](https://github.com/many-question/seancer)), or `custom` | Swappable circuit simulation, headless DRC/LVS verification (swappable with Calibre, Magic, or Netgen), and parasitic extraction backends declared in `project.yaml` |
+
+Install and verify the toolchain with `plain-analog/tools` (`bootstrap.py` emits `plain-analog-doctor/1`; `mock180` installs automatically online with zero overrides):
+
+```sh
+# One-command install (Linux/macOS: ./install.sh | Windows PowerShell: .\install.ps1)
+./install.sh
+
+# Or invoke bootstrap.py explicitly (CI / custom prefix)
+python /path/to/plain-analog-tools/bootstrap.py verify-manifest --json
+python /path/to/plain-analog-tools/bootstrap.py install \
+  --profile minimal \
+  --prefix "$PLAIN_ANALOG_HOME" --json
+python /path/to/plain-analog-tools/bootstrap.py doctor --prefix "$PLAIN_ANALOG_HOME" --json
+python scripts/check_project.py --prefix "$PLAIN_ANALOG_HOME"
+```
+
+Headless physical verification runs via **`pa-verify`** (`<prefix>/bin/pa-verify`, powered underneath by headless KLayout; swappable with Calibre, Magic, or Netgen in `project.yaml`):
+
+```sh
+pa-verify version --json
+pa-verify drc --pdk <pdk_dir> --gds runs/<id>/out/layout.gds --top <cell> --json
+pa-verify lvs --pdk <pdk_dir> --gds runs/<id>/out/layout.gds --schematic runs/<id>/lvs-ckt/flattened.sp --top <cell> --subckt <subckt> --json
+pa-verify self-test --pdk <pdk_dir> --json
+```
+
+## 2. Single-Source-of-Truth (SSOT) Netlist Rule
+
+- **The SPICE/Spectre netlist inside `ckt` is the sole electrical source of truth.**
+- RNL 0.4 records live strictly inside whole-line comments (`* @RNL` in column 1 for SPICE; `// @RNL` or `* @RNL` in Spectre). RNL can never alter a device, parameter, or net connection; if a comment disagrees with the netlist, the netlist wins.
+- Downstream layout, LVS, and schematic viewing consume assembled netlists directly from `ckt`:
+  ```sh
+  toa --json ckt assemble ckt_<40-hex> --relative --format spice -o runs/ckt-out
+  ```
+- Open a local TOA library in RNL Viewer or check cross-object bindings via Format 3 manifests:
+  ```sh
+  toa --json export rnl toa-lib -o library.rnl.json -n
+  toa --json export rnl toa-lib -o library.rnl.json
+  rnl check --manifest library.rnl.json --offline
+  ```
+
+## 3. Strict TOA 0.3 Object & YAML Subset Rules
+
+TOA hashes object directories as Git-compatible trees. Violating any rule below breaks verification or sealing:
+
+1. **Repository root**: `.gitattributes` MUST contain `* -text` so Git never converts LF to CRLF.
+2. **Object tree hygiene**:
+   - Only regular non-executable files (`100644`) and non-empty directories (`40000`); no symlinks or nested objects.
+   - Every file/directory name inside an object uses only `A-Z a-z 0-9 . _ -` (1–64 chars), starts with a letter, digit, or `_` (so **no dotfiles** such as `.gitkeep` or `.gitignore` inside any object directory), and does not end with `.`.
+   - Every object has `toa.yaml` at top level (with `toa: 1` first) plus its type file `<prefix>.yaml` (except `doc`).
+3. **Strict YAML subset** (applies to `toa.yaml` and `<prefix>.yaml`):
+   - UTF-8 without BOM, LF (`\n`) line endings only, trailing LF, no trailing spaces, no tabs outside quoted or block scalars.
+   - Single document only: no `%YAML` directives, no `---` or `...`, no anchors/aliases/tags.
+   - Exactly one space after `:` and `-` when a value follows on the same line (`key: value`, `- item`). Block scalars use only `|` or `|-` (never `>` or `>-`).
+   - Floating-point numbers MUST include a decimal point and a signed exponent when scientific notation is used: write `1.0e-9` or `2.0e+7`, never `1e-9` or `1.e-9`.
+   - **Always quote** string scalars that start with a digit, `+`, `-`, or `.` (for example `'23.1.0'`, `'2026-12-01'`, `'0123abcd...'`, `'../lib'`) or match YAML 1.1 boolean/null words in any case (`'y'`, `'n'`, `'yes'`, `'no'`, `'on'`, `'off'`, `'true'`, `'false'`, `'null'`).
+   - Never leave `TOA-FILL-IN` placeholders when sealing; `toa seal` rejects them even with `-f`.
+   - Always write full `<prefix>_<40-hex>` names inside files; abbreviate only in human chat summaries.
+
+## 4. Normative Tool Commands
+
+### TOA 0.3 (`--json` for programmatic calls)
+
+```sh
+toa --version --json
+toa --offline --no-workspace verify --types --json toa-lib
+toa new ifc -o toa-lib --name my-block
+toa draft -r tpl_<40-hex> -o toa-lib
+toa --json <prefix> check toa-lib/<draft>
+toa --json seal -n toa-lib           # Dry-run preview first
+toa --json seal toa-lib              # Atomic seal (use -k to keep drafts)
+toa --json tpl tests tpl_<40-hex>
+toa --json tpl assemble tpl_<40-hex> -t <test> -o runs/<run-id> -k
+toa --json evd new runs/<run-id> -o toa-lib
+toa --json evd check --fix toa-lib/evd_draft-<tag>
+toa --json evd compare evd_<hashA> evd_<hashB>
+```
+
+### RNL 0.4
+
+```sh
+rnl check circuit.sp
+rnl solve circuit.sp -o runs/rnl-solved
+rnl check runs/rnl-solved/circuit.sp
+rnl render runs/rnl-solved/circuit.sp -o runs/rnl-svg
+```
+
+- Start every SPICE file using the standard collection with `* @RNL(type="header") { @VERSION("0.4"); @USE-PACKAGE(name="rnl-std-all", version="0.4"); }` after line 1 (the SPICE title).
+- Fix all **errors, violations, and warnings** until all three counts are `0`. Hints are informational suggestions, not blockers.
+
+### Laylark 0.2 & Offline Assertion Replay
+
+Assemble from TOA into a fresh run directory outside every input root:
+
+```sh
+toa -w workspace.source.jsonl lay assemble lay_<40-hex> --entry main.lyk:main --netlist sch=ckt_<40-hex> -o runs/<run-id> --json
+```
+
+Then run Laylark from `runs/<run-id>` with a **disjoint** output directory (overlapping `--out-dir` with any declared root or config exits `4` without writes):
+
+```sh
+laylark check --config eval-config.json --deep --json
+laylark build --config eval-config.json --out-dir out --check --check-level full --fail-on violation,unchecked --json
+laylark assert out/layout.gds out/check-evidence.json --check-level full --fail-on violation,unchecked --json
+laylark fmt --check src/main.lyk
+laylark --json render eval-config.json --annotate -o out/preview.png
+```
+
+> **Why `--check-level full --fail-on violation,unchecked` is mandatory at G4+:** Default `--check-level auto` can skip subcell assertions and still exit `0` when violations occur. Always inspect `completed`, `satisfied`, `violation`, `unchecked`, `waived`, and `skipped_subcell_assertions` separately. For synthetic teaching PDKs (`pdk.maturity: placeholder`, such as `mock180`), mark the mounted `@pdk` root `"maturity": "placeholder"` in `eval-config.json` and omit `--production`; for tapeout PDKs (`pdk.maturity: release`), enable `--production` to reject any transitive placeholder dependency (`E4-10`). Official DRC/LVS is still mandatory for signoff.
+
+> **`scripts/run_flow.py` 5-state exit contract:** `run_flow.py` reports `status` as `verified`, `dry_run`, `handoff`, `unchecked`, or `failed` (plus boolean `verified`). `verified` and `dry_run` exit `0`; `handoff` (default remote `seancer`/`custom` handoff emitted without execution, or a submitted remote job still running when wait budget expires) and `unchecked` (legacy raw batch DRC/LVS fallback exited `0` without structured verdict parsing) return `verified: false`, `ok: false`, and exit `2`; failures exit `1`. Pass `--submit` (and optional `--wait <dur>`) on `sim` or `verify` to explicitly submit `seancer` jobs and fetch verified results.
+
+## 5. Mounting External Read-Only PDKs & Switching Backends
+
+1. **External PDK path**: Set `pdk.id`, `pdk.maturity` (`placeholder` or `release`), and point `pdk.path` in `project.yaml` to a read-only local PDK directory (outside Git). `scripts/check_project.py` automatically passes `--path <pdk>/frontend/symbols` to `rnl check` when present, and `scripts/run_flow.py` scans `<pdk>/frontend/models/**` recursively when building its run-local `workspace.source.jsonl`. You can also map individual model/device files in your untracked local `workspace.source.jsonl`:
+   ```sh
+   toa source -dr toa-lib/tpl_<40-hex> -o workspace.source.jsonl
+   # Edit local file paths in workspace.source.jsonl (gitignored)
+   toa --json source -drc toa-lib/tpl_<40-hex>
+   ```
+   File lines in `*.source.jsonl` are honored **only** in the user's own untracked workspace lists, never inside library source lists. For Spectre or mixed-dialect SPICE/Spectre testbenches, `run_flow.py sim` passes `--lang-switch` to `toa tpl assemble` automatically (or on explicit `--lang-switch`).
+2. **Portable Layout Dual-Environment Binding (TOA Mode B)**: Declare `uses: {pdk: external}` in `lay.yaml` and load from `@pdk/tech.lyk`. `run_flow.py layout` resolves the `@pdk` root from `pdk.json` `capabilities.layout.laylark_root` first (relative to the PDK directory), falling back to `backend/laylark/tech` and `backend/laylark`. Assemble against a public synthetic PDK (`--mount pdk=PUBLIC_PDK`) or an authorized local PDK adapter (`--mount pdk=PRIVATE_ADAPTER`) using the exact same sealed upper-level `lay_<40-hex>`. Before sharing any draft publicly, sanitize private bindings with `toa lay sanitize` and preview disclosures with `toa source --publish ... -n`.
+3. **Swapping Execution Backends**: Edit `execution.simulator`, `execution.drc`, `execution.lvs`, and `execution.pex` in `project.yaml` to select `ngspice`, `pa-verify`, `magic`, `netgen`, `seancer`, or `custom` (legacy `klayout` remains accepted for backwards compatibility). Canonical `seancer` job kinds are `sim.spectre@1`, `layout.calibre-drc@1`, `layout.calibre-lvs@1`, and `layout.calibre-pex@1`. By default, `run_flow.py` emits a safe handoff JSON (`status: "handoff"`, exit `2`); add `--submit` (and optional `--wait 5m`) to invoke `seancer run <kind>` directly. Keep remote cluster credentials and endpoints exclusively in untracked user-level config files outside this repository.

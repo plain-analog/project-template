@@ -1,0 +1,8 @@
+module: ota-5t
+pins:
+- {name: inp, kind: analog, direction: in, description: Non-inverting differential input}
+- {name: inn, kind: analog, direction: in, description: Inverting differential input}
+- {name: out, kind: analog, direction: out, description: Single-ended amplifier output}
+- {name: vbias, kind: analog, direction: in, description: Tail current source gate bias}
+- {name: vdd, kind: supply, description: Positive power supply}
+- {name: vss, kind: ground, description: Negative power supply / ground reference}
