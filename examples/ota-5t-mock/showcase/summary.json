@@ -16,7 +16,7 @@
     "rnl": "0.7.0",
     "laylark": "0.2",
     "ngspice": "47",
-    "klayout_py": "0.30.14"
+    "pa_verify": "0.1.0"
   },
   "sealed_objects": {
     "ifc": "ifc_22f0a7346c98a04d61d5ed327883fd80014654a7",
@@ -163,13 +163,13 @@
       ]
     },
     "drc": {
-      "engine": "klayout-py 0.30.14",
+      "engine": "pa-verify 0.1.0 (klayout-db 0.30.14)",
       "ok": true,
       "rules_checked": 48,
       "total_violations": 0
     },
     "lvs": {
-      "engine": "klayout-py 0.30.14",
+      "engine": "pa-verify 0.1.0 (klayout-db 0.30.14)",
       "ok": true,
       "verdict": "MATCH",
       "top_cell": "ota_5t",
