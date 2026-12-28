@@ -63,3 +63,64 @@ One of the highest-frequency analog design bugs across simulators and PDKs is a 
 - **Abstract layers in portable cells**: Define an `@abstract` `BaseTech` interface declaring logical layers (`l_m1`, `l_m2`, `l_m3`, `l_m4`, etc.) and device methods (`nch`, `pch`, `rpoly`, `mom`, `via`, `tap`). Keep raw GDS `(layer, datatype)` numbers strictly inside the concrete PDK implementation class, never hardcoded inside reusable circuit layout cells.
 - **Declare connectivity and pin layers cleanly**: Every conductor layer used with `net=` or `pin(...)` must appear in the concrete class's `connectivity(conductors=[...], connect=[...], pin_map={...})` table so Laylark emits zero `warning:unmodeled-connectivity-layer` warnings and `assert_connected` / `assert_isolated` reflect true electrical continuity.
 - **Verify pin, well, and bulk taps against LVS**: Confirm whether the LVS deck expects port text labels on metal drawing layers (for example `mock180` reads GDS text directly on `M1`–`M4`, written via `place(pin(net, layer=t.l_m2, shape=pad), render_pin=False)` + `place(text(..., net), layer=t.l_m2)`) or dedicated pin layers, and include physical substrate/well taps (`t.tap(False)` tied to `vss`, `t.tap(True)` tied to `vdd` inside a continuous `l_nw` well) so physical bulk extraction matches schematic `B` terminals.
+
+## 5. Declarative LVS Device Map (`verification/lvs/device_map.json`)
+
+When an external PDK instantiates macro-model subcircuits or raw Spectre device calls whose schematic names/parameters differ from the target LVS deck, supply an optional `verification/lvs/device_map.json` (or `execution.lvs.device_map` in `project.yaml`, or `--device-map`). `scripts/run_flow.py` applies this map **strictly to the copied CDL/SPICE netlist handed to LVS**—original schematic files and Spectre simulation bundles remain completely untouched.
+
+### Schema (`plain-analog-lvs-device-map/1`)
+
+```json
+{
+  "schema": "plain-analog-lvs-device-map/1",
+  "source_stubs": {
+    "hv_mos_lvs_subckt": ["d", "g", "s", "b"]
+  },
+  "mappings": {
+    "res_macro": {
+      "prefix": "R",
+      "lvs_device": "rpoly_lvs",
+      "terminals": 3,
+      "drop_params": ["sa", "sb"],
+      "rename_params": {"wr": "w", "lr": "l"},
+      "param_transforms": [
+        {
+          "op": "scaled_ratio",
+          "out": "r",
+          "scale": 100.0,
+          "num": "l",
+          "den": "w",
+          "overwrite": false,
+          "unit": "",
+          "format": ".6g"
+        }
+      ],
+      "append_params": {"m": "1"}
+    },
+    "hv_mos_macro": {
+      "prefix": "X",
+      "lvs_device": "hv_mos_lvs_subckt",
+      "terminals": 4,
+      "stub_pins": ["d", "g", "s", "b"]
+    }
+  }
+}
+```
+
+### Supported Fields & Normalization Behavior
+
+- **Top-level keys**:
+  - `schema`: `"plain-analog-lvs-device-map/1"`.
+  - `mappings` (alias `devices`): object mapping lowercase-matched source model/subcircuit names to rule objects.
+  - `source_stubs` (optional): object mapping `<macro_name>` to an ordered list of stub port names (`["p1", "p2", ...]`).
+- **Per-rule keys**:
+  - `prefix` (alias `lvs_prefix`): target LVS instance letter (`M`, `R`, `C`, `D`, `Q`, or `X`; defaults to `X` when `kind: "subckt"` or `subckt: true`, otherwise `M`). Existing instances already starting with `prefix` keep their name; `X -> X` rules preserve the `X` prefix and CDL `/` delimiter.
+  - `lvs_device` (aliases `lvs_subckt`, `target`, `to`, `device`): target LVS primitive or subcircuit name.
+  - `terminals` (optional): expected pin count enforced before rewriting.
+  - `drop_params` / `rename_params` / `append_params` (optional): case-insensitive (`$`-stripped) parameter removal, renaming, and literal additions.
+  - `param_transforms` (alias `transforms`, optional): ordered list of pure numeric transforms evaluated from pre-drop (or post-rename) parameter values with SPICE/Spectre SI-unit parsing (`a`, `f`, `p`, `n`, `u`, `m`, `k`, `meg`/`M`, `G`, `T`, plus scientific notation). Currently supported `op`:
+    - `scaled_ratio`: computes `scale * num / den` (`num` and `den` default to `1.0` when omitted; safely skipped if a referenced parameter is missing, non-numeric, or `den == 0`). Optional fields: `out` (output parameter name), `scale` (finite float), `overwrite` (default `false`; skips if `out` already exists), `unit` (`""` scalar default, `"si"` auto-SI suffix, or an explicit SI suffix such as `"p"`/`"k"`), and `format` (Python float format spec, default `".6g"`).
+  - `stub_pins` (optional): ordered port list on an `X`-target rule (`["p1", "p2", ...]`), overriding or supplementing top-level `source_stubs`.
+- **Black-box `.SUBCKT` stub emission**: For every mapped `X`-target macro referenced in the translated CDL that declares `stub_pins` or appears in `source_stubs` and is not already defined via `.SUBCKT` / `subckt` in the netlist, `run_flow.py` appends `.SUBCKT <macro_name> <p1> <p2> ...` / `.ENDS` (placed before a trailing `.END` if present).
+- **Spectre-style instance normalization (LVS output only)**: Before rule lookup, `run_flow.py` joins trailing `\` continuations and normalizes raw Spectre-style parenthesized device calls (`M0 (d g s b) model w=1u l=0.5u`, `R1 (a b sub) res_model w=2u l=10u`, as well as `D`/`C`/`Q`/`X` calls) into flat SPICE/CDL pin syntax while leaving user-defined `.SUBCKT` / `subckt` blocks intact.
+

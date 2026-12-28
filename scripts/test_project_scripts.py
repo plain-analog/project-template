@@ -482,6 +482,243 @@ class TestRunFlow(unittest.TestCase):
             # User-defined subcircuit call preserved intact
             self.assertIn("XU1 in out vdd vss / user_stage", lines)
 
+    def test_device_map_scaled_ratio_transform(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-ratio-") as td:
+            tmp = Path(td)
+            src_cdl = tmp / "res.cdl"
+            _write_lf(
+                src_cdl,
+                "\n".join(
+                    [
+                        "* Numeric scaled_ratio transform tests",
+                        ".SUBCKT top a b c d vss",
+                        "XR1 a b vss / res_macro l=10u w=2u",
+                        "XR2 b c vss / res_macro l=2.5e-6 w=500n r=999",
+                        "XR3 c d vss / res_macro l=10u w=0u",
+                        "XR4 d vss vss / res_macro l=10u",
+                        "XC1 a vss / cap_macro area=2p",
+                        "XR5 a c vss / res_overwrite l=10k w=2k r=1",
+                        ".ENDS top",
+                    ]
+                )
+                + "\n",
+            )
+            dmap = tmp / "device_map.json"
+            _write_lf(
+                dmap,
+                json.dumps(
+                    {
+                        "schema": "plain-analog-lvs-device-map/1",
+                        "mappings": {
+                            "res_macro": {
+                                "prefix": "R",
+                                "lvs_device": "rpoly_lvs",
+                                "terminals": 3,
+                                "drop_params": ["l", "w"],
+                                "param_transforms": [
+                                    {
+                                        "op": "scaled_ratio",
+                                        "out": "r",
+                                        "scale": 100.0,
+                                        "num": "l",
+                                        "den": "w",
+                                    }
+                                ],
+                            },
+                            "cap_macro": {
+                                "prefix": "C",
+                                "lvs_device": "mim_lvs",
+                                "terminals": 2,
+                                "param_transforms": [
+                                    {
+                                        "op": "scaled_ratio",
+                                        "out": "c",
+                                        "scale": 2.0,
+                                        "num": "area",
+                                        "unit": "p",
+                                    }
+                                ],
+                            },
+                            "res_overwrite": {
+                                "prefix": "R",
+                                "lvs_device": "rpoly_lvs",
+                                "terminals": 3,
+                                "param_transforms": [
+                                    {
+                                        "op": "scaled_ratio",
+                                        "out": "r",
+                                        "scale": 100.0,
+                                        "num": "l",
+                                        "den": "w",
+                                        "overwrite": True,
+                                    }
+                                ],
+                            },
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            out_cdl = tmp / "res_mapped.cdl"
+            res = run_flow._apply_lvs_device_map(src_cdl, dmap, out_cdl, lvs_format="cdl")
+            self.assertEqual(res["rewritten_instances"], 6)
+            lines = out_cdl.read_text(encoding="utf-8").splitlines()
+            # 100.0 * 10u / 2u = 500, computed even though l and w are dropped
+            self.assertIn("R1 a b vss rpoly_lvs r=500", lines)
+            # Existing r=999 preserved when overwrite=False (default)
+            self.assertIn("R2 b c vss rpoly_lvs r=999", lines)
+            # den == 0 and missing den safely skipped without ZeroDivisionError or fabricated value
+            self.assertIn("R3 c d vss rpoly_lvs", lines)
+            self.assertIn("R4 d vss vss rpoly_lvs", lines)
+            # Optional den omitted: 2.0 * 2p formatted with explicit unit='p' -> 4p
+            self.assertIn("C1 a vss mim_lvs area=2p c=4p", lines)
+            # overwrite=True replaces existing r=1 with 100.0 * 10k / 2k = 500
+            self.assertIn("R5 a c vss rpoly_lvs l=10k w=2k r=500", lines)
+
+    def test_device_map_x_macro_source_stubs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-stubs-") as td:
+            tmp = Path(td)
+            src_cdl = tmp / "stubs.cdl"
+            _write_lf(
+                src_cdl,
+                "\n".join(
+                    [
+                        "* Black-box .SUBCKT stub emission test",
+                        ".SUBCKT predef_lvs_macro a b c",
+                        "R0 a b 1k",
+                        ".ENDS predef_lvs_macro",
+                        ".SUBCKT top d g s b a c",
+                        "XHV1 d g s b / hv_mos_src w=10u l=1u",
+                        "XHV2 d g s b / hv_mos_src w=20u l=1u",
+                        "XSW1 a c b / sw_macro w=4u",
+                        "XPD1 a c b / predef_src",
+                        ".ENDS top",
+                        ".END",
+                    ]
+                )
+                + "\n",
+            )
+            dmap = tmp / "device_map.json"
+            _write_lf(
+                dmap,
+                json.dumps(
+                    {
+                        "schema": "plain-analog-lvs-device-map/1",
+                        "source_stubs": {
+                            "sw_lvs_macro": ["p1", "p2", "sub"],
+                            "predef_lvs_macro": ["a", "b", "c"],
+                            "unused_lvs_macro": ["x", "y"],
+                        },
+                        "mappings": {
+                            "hv_mos_src": {
+                                "prefix": "X",
+                                "lvs_device": "hv_mos_lvs",
+                                "terminals": 4,
+                                "stub_pins": ["d", "g", "s", "b"],
+                            },
+                            "sw_macro": {
+                                "prefix": "X",
+                                "lvs_device": "sw_lvs_macro",
+                                "terminals": 3,
+                            },
+                            "predef_src": {
+                                "prefix": "X",
+                                "lvs_device": "predef_lvs_macro",
+                                "terminals": 3,
+                            },
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            out_cdl = tmp / "stubs_mapped.cdl"
+            res = run_flow._apply_lvs_device_map(src_cdl, dmap, out_cdl, lvs_format="cdl")
+            self.assertEqual(res["appended_stubs"], ["hv_mos_lvs", "sw_lvs_macro"])
+            text = out_cdl.read_text(encoding="utf-8")
+            lines = text.splitlines()
+            # Emitted once per unique referenced X macro, placed BEFORE trailing .END
+            self.assertEqual(lines.count(".SUBCKT hv_mos_lvs d g s b"), 1)
+            self.assertEqual(lines.count(".SUBCKT sw_lvs_macro p1 p2 sub"), 1)
+            self.assertLess(lines.index(".SUBCKT hv_mos_lvs d g s b"), lines.index(".END"))
+            self.assertLess(lines.index(".SUBCKT sw_lvs_macro p1 p2 sub"), lines.index(".END"))
+            # Already-defined subckt is NOT duplicated; unreferenced stub is NOT emitted
+            self.assertEqual(text.count("predef_lvs_macro"), 3)  # .SUBCKT, .ENDS, and mapped call XPD1
+            self.assertNotIn("unused_lvs_macro", text)
+
+    def test_device_map_spectre_parenthesized_instances(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-spec-") as td:
+            tmp = Path(td)
+            src_net = tmp / "spectre_like.cdl"
+            orig_text = "\n".join(
+                [
+                    "// Spectre-style device instances inside LVS netlist",
+                    ".SUBCKT top d g s b a out",
+                    "M0 (d g s b) my_nmos w=1u l=0.5u sa=0.3u // main transistor",
+                    "R1 (a out b) my_res \\",
+                    "    w=2u l=10u",
+                    "M2 (out g b b) unmapped_nmos w=2u l=0.5u",
+                    "M3 (d g s b) hv_mos_model w=8u l=1u",
+                    ".ENDS top",
+                ]
+            ) + "\n"
+            _write_lf(src_net, orig_text)
+            dmap = tmp / "device_map.json"
+            _write_lf(
+                dmap,
+                json.dumps(
+                    {
+                        "schema": "plain-analog-lvs-device-map/1",
+                        "mappings": {
+                            "my_nmos": {
+                                "prefix": "M",
+                                "lvs_device": "nmos_lvs",
+                                "terminals": 4,
+                                "drop_params": ["sa"],
+                            },
+                            "my_res": {
+                                "prefix": "R",
+                                "lvs_device": "rpoly_lvs",
+                                "terminals": 3,
+                                "param_transforms": [
+                                    {
+                                        "op": "scaled_ratio",
+                                        "out": "r",
+                                        "scale": 100.0,
+                                        "num": "l",
+                                        "den": "w",
+                                    }
+                                ],
+                            },
+                            "hv_mos_model": {
+                                "prefix": "X",
+                                "lvs_device": "hv_mos_lvs",
+                                "terminals": 4,
+                                "stub_pins": ["d", "g", "s", "b"],
+                            },
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            out_cdl = tmp / "spectre_mapped.cdl"
+            res = run_flow._apply_lvs_device_map(src_net, dmap, out_cdl, lvs_format="cdl")
+            # Original Spectre source file remains untouched
+            self.assertEqual(src_net.read_text(encoding="utf-8"), orig_text)
+            self.assertEqual(res["rewritten_instances"], 3)
+            self.assertEqual(res["normalized_spectre_instances"], 4)
+            self.assertEqual(res["appended_stubs"], ["hv_mos_lvs"])
+            lines = out_cdl.read_text(encoding="utf-8").splitlines()
+            self.assertIn("M0 d g s b nmos_lvs w=1u l=0.5u", lines)
+            self.assertIn("R1 a out b rpoly_lvs w=2u l=10u r=500", lines)
+            # Unmapped Spectre parenthesized call normalized cleanly to flat pin syntax
+            self.assertIn("M2 out g b b unmapped_nmos w=2u l=0.5u", lines)
+            # Spectre M-call mapped to X-macro gets X prefix, CDL '/', and black-box .SUBCKT stub
+            self.assertIn("XM3 d g s b / hv_mos_lvs w=8u l=1u", lines)
+            self.assertIn(".SUBCKT hv_mos_lvs d g s b", lines)
+
     def test_native_external_laylark_mount(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pa-ut-native-") as td:
             tmp = Path(td)

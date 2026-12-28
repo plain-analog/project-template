@@ -21,6 +21,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -438,13 +439,210 @@ def resolve_device_map(
     return None
 
 
-def _load_device_map(map_path: Path) -> dict[str, dict[str, Any]]:
+_SI_NUM_RE = re.compile(
+    r"^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*([a-zA-Z]*)$"
+)
+_SI_BASE_UNITS = {"", "m", "f", "h", "v", "a", "s", "hz", "ohm", "ohms"}
+_SI_PREFIX_FACTORS: dict[str, float] = {
+    "a": 1e-18,
+    "A": 1e-18,
+    "f": 1e-15,
+    "F": 1e-15,
+    "p": 1e-12,
+    "P": 1e-12,
+    "n": 1e-9,
+    "N": 1e-9,
+    "u": 1e-6,
+    "U": 1e-6,
+    "m": 1e-3,
+    "k": 1e3,
+    "K": 1e3,
+    "M": 1e6,
+    "g": 1e9,
+    "G": 1e9,
+    "t": 1e12,
+    "T": 1e12,
+}
+_SI_UNIT_FACTORS: dict[str, float] = {
+    **_SI_PREFIX_FACTORS,
+    "meg": 1e6,
+    "MEG": 1e6,
+    "Meg": 1e6,
+}
+_SI_AUTO_LADDER: list[tuple[float, str]] = [
+    (1e12, "T"),
+    (1e9, "G"),
+    (1e6, "meg"),
+    (1e3, "k"),
+    (1.0, ""),
+    (1e-3, "m"),
+    (1e-6, "u"),
+    (1e-9, "n"),
+    (1e-12, "p"),
+    (1e-15, "f"),
+    (1e-18, "a"),
+]
+_SPECTRE_INST_RE = re.compile(r"^([A-Za-z_][^\s()]*)\s*\(([^)]*)\)\s+(\S+)(?:\s+(.*))?$")
+_SPECTRE_DIRECTIVES = {
+    "simulator",
+    "parameters",
+    "include",
+    "ahdl_include",
+    "model",
+    "section",
+    "endsection",
+    "global",
+    "options",
+    "save",
+    "subckt",
+    "ends",
+    "alter",
+    "altergroup",
+    "ic",
+    "nodeset",
+    "statistics",
+    "process",
+    "mismatch",
+    "correlate",
+    "truncate",
+    "vary",
+}
+_DEVICE_INSTANCE_PREFIXES = ("x", "m", "r", "d", "c", "q")
+
+
+def _parse_spice_si_number(raw: Any) -> float | None:
+    """Parse a SPICE/Spectre numeric scalar with optional SI unit suffix (e.g. 10u, 2.5e-6, 10k, 1.5meg)."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        s = s[1:-1].strip()
+    m = _SI_NUM_RE.match(s)
+    if not m:
+        return None
+    try:
+        base = float(m.group(1))
+    except ValueError:
+        return None
+    if not math.isfinite(base):
+        return None
+    suffix = m.group(2)
+    if not suffix:
+        return base
+    low = suffix.lower()
+    if low.startswith("meg") and low[3:] in _SI_BASE_UNITS:
+        val = base * 1e6
+        return val if math.isfinite(val) else None
+    if len(low) > 1 and low in _SI_BASE_UNITS:
+        return base
+    head, tail = suffix[0], suffix[1:].lower()
+    if head in _SI_PREFIX_FACTORS and tail in _SI_BASE_UNITS:
+        val = base * _SI_PREFIX_FACTORS[head]
+        return val if math.isfinite(val) else None
+    return None
+
+
+def _format_derived_param(val: float, fmt: str = ".6g", unit: str = "") -> str:
+    clean_fmt = (fmt or ".6g").lstrip(":")
+    if not unit:
+        return format(val, clean_fmt)
+    if unit.lower() == "si":
+        if val == 0.0:
+            return "0"
+        mag = abs(val)
+        for factor, suffix in _SI_AUTO_LADDER:
+            if mag >= factor * (1.0 - 1e-12):
+                return f"{format(val / factor, clean_fmt)}{suffix}"
+        factor, suffix = _SI_AUTO_LADDER[-1]
+        return f"{format(val / factor, clean_fmt)}{suffix}"
+    if unit in _SI_UNIT_FACTORS:
+        return f"{format(val / _SI_UNIT_FACTORS[unit], clean_fmt)}{unit}"
+    return f"{format(val, clean_fmt)}{unit}"
+
+
+def _parse_param_transforms(raw_transforms: Any, model_key: str) -> list[dict[str, Any]]:
+    if not raw_transforms:
+        return []
+    if not isinstance(raw_transforms, list):
+        raise ValueError(f"device_map entry '{model_key}' field 'param_transforms' must be a list")
+    parsed: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_transforms):
+        if not isinstance(item, dict):
+            raise ValueError(f"device_map entry '{model_key}' param_transforms[{idx}] must be an object")
+        op = str(item.get("op") or "").strip().lower()
+        if op != "scaled_ratio":
+            raise ValueError(
+                f"Unsupported param_transform op {op!r} in device_map entry '{model_key}' (supported: 'scaled_ratio')"
+            )
+        out_key = str(item.get("out") or "").strip()
+        if not out_key:
+            raise ValueError(f"device_map entry '{model_key}' param_transforms[{idx}] missing 'out'")
+        if "scale" not in item:
+            raise ValueError(f"device_map entry '{model_key}' param_transforms[{idx}] missing 'scale'")
+        try:
+            scale = float(item["scale"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"device_map entry '{model_key}' param_transforms[{idx}] invalid numeric 'scale': {item['scale']!r}"
+            ) from exc
+        if not math.isfinite(scale):
+            raise ValueError(
+                f"device_map entry '{model_key}' param_transforms[{idx}] non-finite 'scale': {item['scale']!r}"
+            )
+        num_key = str(item["num"]).strip().lstrip("$").lower() if item.get("num") is not None else None
+        den_key = str(item["den"]).strip().lstrip("$").lower() if item.get("den") is not None else None
+        if num_key == "":
+            num_key = None
+        if den_key == "":
+            den_key = None
+        fmt = str(item.get("format") or ".6g").strip().lstrip(":") or ".6g"
+        try:
+            format(1.0, fmt)
+        except ValueError as exc:
+            raise ValueError(
+                f"device_map entry '{model_key}' param_transforms[{idx}] invalid 'format': {fmt!r}"
+            ) from exc
+        unit = str(item.get("unit") or "").strip()
+        overwrite = bool(item.get("overwrite", False))
+        parsed.append(
+            {
+                "op": op,
+                "out": out_key,
+                "scale": scale,
+                "num": num_key,
+                "den": den_key,
+                "overwrite": overwrite,
+                "unit": unit,
+                "format": fmt,
+            }
+        )
+    return parsed
+
+
+def _load_device_map_bundle(
+    map_path: Path,
+) -> tuple[dict[str, dict[str, Any]], dict[str, tuple[str, list[str]]]]:
     raw = json.loads(map_path.read_text(encoding="utf-8"))
+    source_stubs: dict[str, tuple[str, list[str]]] = {}
+    if isinstance(raw, dict) and raw.get("source_stubs") is not None:
+        raw_stubs = raw.get("source_stubs")
+        if not isinstance(raw_stubs, dict):
+            raise ValueError(f"device_map 'source_stubs' in {map_path} must be an object mapping macro -> pin list")
+        for macro_k, pin_list in raw_stubs.items():
+            mk_name = str(macro_k).strip()
+            if not mk_name:
+                continue
+            if not isinstance(pin_list, list):
+                raise ValueError(f"device_map source_stubs['{mk_name}'] must be a list of pin names")
+            pins_clean = [str(p).strip() for p in pin_list if str(p).strip()]
+            if pins_clean:
+                source_stubs[mk_name.lower()] = (mk_name, pins_clean)
+
     entries = raw.get("mappings") if isinstance(raw, dict) else None
     if entries is None and isinstance(raw, dict):
         entries = raw.get("devices")
     if entries is None and isinstance(raw, dict):
-        entries = {k: v for k, v in raw.items() if k != "schema"}
+        entries = {k: v for k, v in raw.items() if k not in ("schema", "source_stubs")}
     normalized: dict[str, dict[str, Any]] = {}
     if isinstance(entries, dict):
         items = list(entries.items())
@@ -469,6 +667,8 @@ def _load_device_map(map_path: Path) -> dict[str, dict[str, Any]]:
                 "drop_params": set(),
                 "rename_params": {},
                 "append_params": {},
+                "param_transforms": [],
+                "stub_pins": [],
             }
         elif isinstance(spec, dict):
             lvs_dev = str(
@@ -487,6 +687,15 @@ def _load_device_map(map_path: Path) -> dict[str, dict[str, Any]]:
             )
             raw_prefix = str(spec.get("prefix") or spec.get("lvs_prefix") or "").strip()
             eff_prefix = raw_prefix or ("X" if is_subckt_target else "M")
+            raw_stub_pins = spec.get("stub_pins")
+            if raw_stub_pins is not None and not isinstance(raw_stub_pins, list):
+                raise ValueError(f"device_map entry '{mk}' field 'stub_pins' must be a list of pin names")
+            stub_pins = [str(p).strip() for p in (raw_stub_pins or []) if str(p).strip()]
+            raw_transforms = (
+                spec.get("param_transforms")
+                if spec.get("param_transforms") is not None
+                else spec.get("transforms")
+            )
             norm = {
                 "prefix": eff_prefix,
                 "lvs_device": lvs_dev,
@@ -500,11 +709,31 @@ def _load_device_map(map_path: Path) -> dict[str, dict[str, Any]]:
                     str(k).strip(): str(v).strip()
                     for k, v in (spec.get("append_params") or {}).items()
                 },
+                "param_transforms": _parse_param_transforms(raw_transforms, mk),
+                "stub_pins": stub_pins,
             }
         else:
             continue
         normalized[mk.lower()] = norm
-    return normalized
+    return normalized, source_stubs
+
+
+def _load_device_map(map_path: Path) -> dict[str, dict[str, Any]]:
+    mappings, _ = _load_device_map_bundle(map_path)
+    return mappings
+
+
+def _is_subckt_boundary(stripped: str) -> tuple[bool, str | None]:
+    """Detect SPICE (.subckt/.ends) or Spectre (subckt/ends) block boundaries."""
+    toks = stripped.split()
+    if not toks:
+        return False, None
+    head = toks[0].lower()
+    if head in (".subckt", "subckt"):
+        return True, (toks[1].lower() if len(toks) >= 2 else None)
+    if head in (".ends", "ends"):
+        return True, None
+    return False, None
 
 
 def _apply_lvs_device_map(
@@ -514,90 +743,151 @@ def _apply_lvs_device_map(
     *,
     lvs_format: str = "spice",
 ) -> dict[str, Any]:
-    """Translate subcircuit macro calls (X... <model>) into LVS targets (M/R/D/C or X) without mutating source."""
-    mappings = _load_device_map(map_path)
+    """Translate device instances into LVS targets (M/R/D/C/Q or X) for CDL/SPICE LVS without mutating source.
+
+    Supports SPICE/CDL X/M/R/D/C/Q calls, Spectre parenthesized pin lists (`M0 (d g s b) model ...`),
+    declarative `scaled_ratio` parameter transforms, and black-box `.SUBCKT` stub emission for mapped X macros.
+    """
+    mappings, source_stubs = _load_device_map_bundle(map_path)
+    effective_stubs: dict[str, tuple[str, list[str]]] = dict(source_stubs)
+    for spec in mappings.values():
+        if spec.get("stub_pins"):
+            effective_stubs[spec["lvs_device"].lower()] = (spec["lvs_device"], list(spec["stub_pins"]))
+
     raw_lines = netlist_path.read_text(encoding="utf-8", errors="replace").splitlines()
 
-    # Join SPICE/CDL '+' continuation lines into logical lines while preserving comments/directives
+    # Join SPICE/CDL '+' and Spectre trailing '\' continuation lines into logical lines
     logical_lines: list[str] = []
+    pending_backslash = False
     for line in raw_lines:
         stripped = line.lstrip()
-        if stripped.startswith("+") and logical_lines and not logical_lines[-1].lstrip().startswith("*"):
+        if pending_backslash and logical_lines:
+            cont = stripped
+            if cont.rstrip().endswith("\\"):
+                logical_lines[-1] = logical_lines[-1].rstrip() + " " + cont.rstrip()[:-1].rstrip()
+                pending_backslash = True
+            else:
+                logical_lines[-1] = logical_lines[-1].rstrip() + " " + cont
+                pending_backslash = False
+        elif stripped.startswith("+") and logical_lines and not logical_lines[-1].lstrip().startswith(("*", "//")):
             logical_lines[-1] = logical_lines[-1].rstrip() + " " + stripped[1:].strip()
         else:
-            logical_lines.append(line)
+            if not stripped.startswith(("*", "//")) and line.rstrip().endswith("\\"):
+                logical_lines.append(line.rstrip()[:-1].rstrip())
+                pending_backslash = True
+            else:
+                logical_lines.append(line)
+                pending_backslash = False
 
-    # Protect user-defined .subckt blocks in the same netlist from accidental macro rewrites
+    # Protect user-defined .subckt / Spectre subckt blocks from macro rewrites & duplicate stubs
     defined_subckts: set[str] = set()
     for line in logical_lines:
-        toks = line.strip().split()
-        if len(toks) >= 2 and toks[0].lower() == ".subckt":
-            defined_subckts.add(toks[1].lower())
+        is_bound, sub_name = _is_subckt_boundary(line.strip())
+        if is_bound and sub_name:
+            defined_subckts.add(sub_name)
 
     # Pre-collect existing instance names per subckt scope to avoid collisions on rename
     scope_existing_names: list[set[str]] = [set()]
     cur_scope = 0
     for line in logical_lines:
         stripped = line.strip()
-        low = stripped.lower()
-        if low.startswith(".subckt") or low.startswith(".ends"):
+        is_bound, _ = _is_subckt_boundary(stripped)
+        if is_bound:
             cur_scope += 1
             scope_existing_names.append(set())
             continue
-        if not stripped or stripped.startswith("*") or stripped.startswith("."):
+        if not stripped or stripped.startswith("*") or stripped.startswith("//") or stripped.startswith("."):
             continue
-        toks = stripped.split()
-        if toks:
-            scope_existing_names[cur_scope].add(toks[0].lower())
+        m_spec_scan = _SPECTRE_INST_RE.match(stripped)
+        if m_spec_scan:
+            first_tok = m_spec_scan.group(1)
+        else:
+            toks = stripped.split()
+            first_tok = toks[0] if toks else ""
+        if first_tok and first_tok.lower() not in _SPECTRE_DIRECTIVES:
+            scope_existing_names[cur_scope].add(first_tok.lower())
 
     out_lines: list[str] = []
     rewritten_total = 0
+    normalized_spectre_total = 0
     by_model: dict[str, int] = {}
+    mapped_x_targets: list[str] = []
+    seen_mapped_x_low: set[str] = set()
     scope_idx = 0
     used_names: set[str] = set(scope_existing_names[0])
 
     for line in logical_lines:
         stripped = line.strip()
-        low = stripped.lower()
-        if low.startswith(".subckt") or low.startswith(".ends"):
+        is_bound, _ = _is_subckt_boundary(stripped)
+        if is_bound:
             scope_idx += 1
             used_names = set(scope_existing_names[scope_idx])
             out_lines.append(line)
             continue
-        if not stripped or stripped.startswith("*") or stripped.startswith("."):
+        if not stripped or stripped.startswith("*") or stripped.startswith("//") or stripped.startswith("."):
             out_lines.append(line)
             continue
 
-        tokens = stripped.split()
-        inst = tokens[0]
-        if not inst.lower().startswith("x") or len(tokens) < 3:
-            used_names.add(inst.lower())
+        # Strip inline Spectre '//' comments for parsing without altering unmatched lines
+        work_line = stripped.split("//", 1)[0].strip() if "//" in stripped else stripped
+        if not work_line:
             out_lines.append(line)
             continue
 
-        # Parse terminals, model name, and key=val parameters (supports CDL '/' delimiter)
-        rest = tokens[1:]
+        inst = ""
         pins: list[str] = []
         model_name: str | None = None
         param_tokens: list[str] = []
-        had_slash = "/" in rest
-        if had_slash:
-            slash_idx = rest.index("/")
-            pins = rest[:slash_idx]
-            after_slash = rest[slash_idx + 1 :]
-            if after_slash:
-                model_name = after_slash[0]
-                param_tokens = after_slash[1:]
+        had_slash = False
+        had_spectre_parens = False
+
+        m_spec = _SPECTRE_INST_RE.match(work_line)
+        if m_spec:
+            cand_inst = m_spec.group(1)
+            if cand_inst.lower() in _SPECTRE_DIRECTIVES or cand_inst[0].lower() not in _DEVICE_INSTANCE_PREFIXES:
+                used_names.add(cand_inst.lower())
+                out_lines.append(line)
+                continue
+            inst = cand_inst
+            pins = m_spec.group(2).split()
+            model_name = m_spec.group(3)
+            raw_param_str = (m_spec.group(4) or "").strip()
+            if raw_param_str:
+                raw_param_str = re.sub(r"(\S+)\s*=\s*(\S+)", r"\1=\2", raw_param_str)
+                param_tokens = raw_param_str.split()
+            had_spectre_parens = True
         else:
-            non_param: list[str] = []
-            for idx_tok, tok in enumerate(rest):
-                if "=" in tok or tok.startswith("$"):
-                    param_tokens = rest[idx_tok:]
-                    break
-                non_param.append(tok)
-            if len(non_param) >= 2:
-                pins = non_param[:-1]
-                model_name = non_param[-1]
+            tokens = work_line.split()
+            inst = tokens[0]
+            if (
+                len(tokens) < 3
+                or inst.lower() in _SPECTRE_DIRECTIVES
+                or inst[0].lower() not in _DEVICE_INSTANCE_PREFIXES
+            ):
+                used_names.add(inst.lower())
+                out_lines.append(line)
+                continue
+
+            # Parse terminals, model name, and key=val parameters (supports CDL '/' delimiter)
+            rest = tokens[1:]
+            had_slash = "/" in rest
+            if had_slash:
+                slash_idx = rest.index("/")
+                pins = rest[:slash_idx]
+                after_slash = rest[slash_idx + 1 :]
+                if after_slash:
+                    model_name = after_slash[0]
+                    param_tokens = after_slash[1:]
+            else:
+                non_param: list[str] = []
+                for idx_tok, tok in enumerate(rest):
+                    if "=" in tok or tok.startswith("$"):
+                        param_tokens = rest[idx_tok:]
+                        break
+                    non_param.append(tok)
+                if len(non_param) >= 2:
+                    pins = non_param[:-1]
+                    model_name = non_param[-1]
 
         spec = (
             mappings.get(model_name.lower())
@@ -606,7 +896,14 @@ def _apply_lvs_device_map(
         )
         if not spec:
             used_names.add(inst.lower())
-            out_lines.append(line)
+            if had_spectre_parens and model_name and pins:
+                if inst.lower().startswith("x") and lvs_format.lower() == "cdl":
+                    out_lines.append(" ".join([inst, *pins, "/", model_name, *param_tokens]))
+                else:
+                    out_lines.append(" ".join([inst, *pins, model_name, *param_tokens]))
+                normalized_spectre_total += 1
+            else:
+                out_lines.append(line)
             continue
 
         expected_terms = spec.get("terminals")
@@ -616,19 +913,22 @@ def _apply_lvs_device_map(
             )
 
         prefix = spec["prefix"]
-        tail = inst[1:]
-        if prefix.upper() == "X":
-            # X -> X subcircuit macro mapping: preserve existing X instance name verbatim
+        if inst.upper().startswith(prefix.upper()):
+            # Preserve existing instance name verbatim when already prefixed with target letter
             new_inst = inst
         else:
-            if tail.lower().startswith(prefix.lower()) and len(tail) > len(prefix):
-                preferred = prefix + tail[len(prefix) :]
+            if prefix.upper() == "X":
+                preferred = f"{prefix}{inst}"
             else:
-                preferred = prefix + tail
+                tail = inst[1:]
+                if tail.lower().startswith(prefix.lower()) and len(tail) > len(prefix):
+                    preferred = prefix + tail[len(prefix) :]
+                else:
+                    preferred = prefix + tail
             if preferred.lower() not in used_names:
                 new_inst = preferred
-            elif f"{prefix}{tail}".lower() not in used_names:
-                new_inst = f"{prefix}{tail}"
+            elif f"{prefix}{inst}".lower() not in used_names:
+                new_inst = f"{prefix}{inst}"
             else:
                 suffix = 1
                 while f"{preferred}_{suffix}".lower() in used_names:
@@ -636,7 +936,16 @@ def _apply_lvs_device_map(
                 new_inst = f"{preferred}_{suffix}"
         used_names.add(new_inst.lower())
 
+        # Capture pre-drop raw parameter values so transforms can reference dropped inputs
+        raw_param_values: dict[str, str] = {}
+        for ptok in param_tokens:
+            if "=" in ptok:
+                rk, rv = ptok.split("=", 1)
+                raw_param_values[rk.lstrip("$").lower()] = rv
+
         new_params: list[str] = []
+        effective_param_values: dict[str, str] = {}
+        param_index_by_key: dict[str, int] = {}
         drop_params: set[str] = spec["drop_params"]
         rename_params: dict[str, str] = spec["rename_params"]
         for ptok in param_tokens:
@@ -648,9 +957,54 @@ def _apply_lvs_device_map(
             if norm_k in drop_params:
                 continue
             if norm_k in rename_params:
-                new_params.append(f"{rename_params[norm_k]}={raw_v}")
+                dst_k = rename_params[norm_k]
             else:
-                new_params.append(f"{raw_k.lstrip('$')}={raw_v}")
+                dst_k = raw_k.lstrip("$")
+            dst_low = dst_k.lstrip("$").lower()
+            param_index_by_key[dst_low] = len(new_params)
+            new_params.append(f"{dst_k}={raw_v}")
+            effective_param_values[dst_low] = raw_v
+
+        # Evaluate declarative numeric transforms (e.g. scaled_ratio)
+        for tf in spec.get("param_transforms") or []:
+            if tf["op"] != "scaled_ratio":
+                continue
+            out_key = tf["out"]
+            out_low = out_key.lstrip("$").lower()
+            if out_low in param_index_by_key and not tf["overwrite"]:
+                continue
+
+            if tf["num"] is not None:
+                raw_num = raw_param_values.get(tf["num"])
+                if raw_num is None:
+                    raw_num = effective_param_values.get(tf["num"])
+                num_val = _parse_spice_si_number(raw_num)
+                if num_val is None:
+                    continue
+            else:
+                num_val = 1.0
+
+            if tf["den"] is not None:
+                raw_den = raw_param_values.get(tf["den"])
+                if raw_den is None:
+                    raw_den = effective_param_values.get(tf["den"])
+                den_val = _parse_spice_si_number(raw_den)
+                if den_val is None or den_val == 0.0:
+                    continue
+            else:
+                den_val = 1.0
+
+            derived_val = tf["scale"] * num_val / den_val
+            if not math.isfinite(derived_val):
+                continue
+            formatted = _format_derived_param(derived_val, tf["format"], tf["unit"])
+            if out_low in param_index_by_key:
+                new_params[param_index_by_key[out_low]] = f"{out_key}={formatted}"
+            else:
+                param_index_by_key[out_low] = len(new_params)
+                new_params.append(f"{out_key}={formatted}")
+            effective_param_values[out_low] = formatted
+
         for ak, av in spec["append_params"].items():
             new_params.append(f"{ak}={av}")
 
@@ -660,8 +1014,51 @@ def _apply_lvs_device_map(
             rebuilt = " ".join([new_inst, *pins, spec["lvs_device"], *new_params])
         out_lines.append(rebuilt)
         rewritten_total += 1
+        if had_spectre_parens:
+            normalized_spectre_total += 1
         assert model_name is not None
         by_model[model_name] = by_model.get(model_name, 0) + 1
+        if prefix.upper() == "X":
+            lvs_dev = spec["lvs_device"]
+            if lvs_dev.lower() not in seen_mapped_x_low:
+                seen_mapped_x_low.add(lvs_dev.lower())
+                mapped_x_targets.append(lvs_dev)
+
+    # Emit black-box .SUBCKT stubs for mapped X macros declared in stub_pins / source_stubs
+    # and not already defined in the netlist (insert before a trailing .END if present).
+    appended_stubs: list[str] = []
+    stub_lines: list[str] = []
+    for lvs_dev in mapped_x_targets:
+        low_dev = lvs_dev.lower()
+        if low_dev in defined_subckts:
+            continue
+        stub_entry = effective_stubs.get(low_dev)
+        if not stub_entry:
+            continue
+        canon_name, stub_pins = stub_entry
+        if not stub_pins:
+            continue
+        stub_lines.append(f".SUBCKT {canon_name} {' '.join(stub_pins)}")
+        stub_lines.append(".ENDS")
+        appended_stubs.append(canon_name)
+
+    if stub_lines:
+        end_idx: int | None = None
+        for idx in range(len(out_lines) - 1, -1, -1):
+            s = out_lines[idx].strip()
+            if not s or s.startswith("*") or s.startswith("//"):
+                continue
+            tok0 = s.split()[0].lower()
+            if tok0 == ".end":
+                end_idx = idx
+            break
+        if end_idx is not None:
+            insert_block = ([""] if end_idx > 0 and out_lines[end_idx - 1].strip() else []) + stub_lines + [""]
+            out_lines[end_idx:end_idx] = insert_block
+        else:
+            if out_lines and out_lines[-1].strip():
+                out_lines.append("")
+            out_lines.extend(stub_lines)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8", newline="\n")
@@ -669,7 +1066,9 @@ def _apply_lvs_device_map(
         "device_map": str(map_path),
         "output": str(out_path),
         "rewritten_instances": rewritten_total,
+        "normalized_spectre_instances": normalized_spectre_total,
         "by_model": by_model,
+        "appended_stubs": appended_stubs,
     }
 
 
@@ -2024,14 +2423,17 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 netlist_path, device_map_path, mapped_out, lvs_format=lvs_format
             )
             netlist_path = mapped_out
-            steps.append(
-                {
-                    "step": "lvs_device_map",
-                    "returncode": 0,
-                    "device_map": str(device_map_path),
-                    "rewritten_instances": device_map_info["rewritten_instances"],
-                }
-            )
+            step_map: dict[str, Any] = {
+                "step": "lvs_device_map",
+                "returncode": 0,
+                "device_map": str(device_map_path),
+                "rewritten_instances": device_map_info["rewritten_instances"],
+            }
+            if device_map_info.get("normalized_spectre_instances"):
+                step_map["normalized_spectre_instances"] = device_map_info["normalized_spectre_instances"]
+            if device_map_info.get("appended_stubs"):
+                step_map["appended_stubs"] = device_map_info["appended_stubs"]
+            steps.append(step_map)
 
         if not failed:
             if backend == "pa-verify":
