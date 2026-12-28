@@ -46,7 +46,22 @@ ABS_PATH_PATTERNS = [
     ("linux_home_path", re.compile(r"/home/[A-Za-z0-9._-]+/")),
 ]
 
+# Standard generic POSIX system roots never treated as personal user paths.
+# Additional project-specific shared roots may be declared in project.yaml under
+# `check.allowed_system_roots` (never hardcoded in this template).
+DEFAULT_ALLOWED_SYSTEM_ROOTS = ("/opt/", "/usr/")
+
+# Bundled agent skill folders installed by `bootstrap.py install-skills` legitimately ship
+# example `workspace.source.jsonl` / `eval-config.json` files; exempt only handoff-filename
+# checks there while keeping SECRET_PATTERNS strictly active everywhere.
+SKILL_HANDOFF_EXEMPT_PREFIXES = (
+    ".agents/skills/",
+    ".claude/skills/",
+    ".codex/skills/",
+)
+
 LOCAL_HANDOFF_FILES = {"workspace.source.jsonl", "toa-run.json", "eval-config.json"}
+SEALED_OBJ_RE = re.compile(r"^(?:ifc|ckt|tbn|tpl|evd|adp|doc|lib|lay)_[0-9a-f]{40}$")
 
 
 def _strip_comment(line: str) -> str:
@@ -243,17 +258,39 @@ def resolve_pdk_dir(
     override: str | None = None,
     prefix: str | None = None,
 ) -> Path | None:
+    """Resolve active PDK directory with cross-host out-of-tree private PDK support.
+
+    Precedence:
+      1. Explicit CLI override (--pdk / --pdk-path)
+      2. $PLAIN_ANALOG_PRIVATE_PDK_HOME/<pdk.id>
+      3. ~/.plain-analog-private/pdks/<pdk.id>
+      4. project.yaml -> pdk.path
+      5. <prefix>/pdks/<pdk.id> (followed by $PLAIN_ANALOG_HOME, ~/.plain-analog, ../pdks)
+    """
     if override:
         p = Path(override).expanduser().resolve()
         return p if p.is_dir() else None
     pdk_cfg = (project or {}).get("pdk") or {}
     pdk_id = str(pdk_cfg.get("id") or "").strip()
     configured_path = str(pdk_cfg.get("path") or "").strip()
+
+    if pdk_id:
+        priv_home = os.environ.get("PLAIN_ANALOG_PRIVATE_PDK_HOME")
+        if priv_home:
+            cand = Path(priv_home).expanduser() / pdk_id
+            if cand.is_dir():
+                return cand.resolve()
+        default_priv = Path.home() / ".plain-analog-private" / "pdks" / pdk_id
+        if default_priv.is_dir():
+            return default_priv.resolve()
+
     if configured_path:
         p = Path(configured_path).expanduser()
         if not p.is_absolute():
             p = (root / p).resolve()
-        return p if p.is_dir() else None
+        if p.is_dir():
+            return p.resolve()
+
     if not pdk_id:
         return None
 
@@ -301,6 +338,9 @@ def check_repo(
     rnl_bin: str | None,
     laylark_bin: str | None,
     prefix: str | None = None,
+    *,
+    pdk_override: str | None = None,
+    all_sealed_rnl: bool = False,
 ) -> dict[str, Any]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -452,14 +492,51 @@ def check_repo(
             checks["targets_yaml"] = {"ok": False}
 
     # 8. Secret, absolute path, and handoff leakage scan
+    check_cfg = (proj or {}).get("check") if isinstance((proj or {}).get("check"), dict) else {}
+    raw_allowed_roots = check_cfg.get("allowed_system_roots") or []
+    allowed_system_roots: list[str] = list(DEFAULT_ALLOWED_SYSTEM_ROOTS)
+    if isinstance(raw_allowed_roots, list):
+        for entry in raw_allowed_roots:
+            norm = str(entry or "").strip().replace("\\", "/")
+            if norm:
+                if not norm.endswith("/"):
+                    norm += "/"
+                allowed_system_roots.append(norm)
+    elif raw_allowed_roots:
+        errors.append("project.yaml check.allowed_system_roots must be a list of path prefixes.")
+
+    raw_archived = check_cfg.get("archived_paths") or []
+    archived_prefixes: list[str] = []
+    if isinstance(raw_archived, list):
+        for entry in raw_archived:
+            norm = str(entry or "").strip().replace("\\", "/").lstrip("./")
+            if norm:
+                archived_prefixes.append(norm)
+    elif raw_archived:
+        errors.append("project.yaml check.archived_paths must be a list of repo-relative path prefixes.")
+
+    def _is_archived_rel(rel_posix: str) -> bool:
+        for pfx in archived_prefixes:
+            if pfx.endswith("/"):
+                if rel_posix.startswith(pfx):
+                    return True
+            elif rel_posix == pfx or rel_posix.startswith(pfx + "/"):
+                return True
+        return False
+
+    def _is_allowed_system_path(matched_text: str) -> bool:
+        norm = matched_text.replace("\\", "/")
+        return any(norm.startswith(root_pfx) for root_pfx in allowed_system_roots)
+
     leak_hits: list[str] = []
+    archived_path_notes: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
         rel_dir = Path(dirpath).relative_to(root)
         for fname in filenames:
             fpath = Path(dirpath) / fname
             rel_str = (rel_dir / fname).as_posix()
-            if fname in LOCAL_HANDOFF_FILES:
+            if fname in LOCAL_HANDOFF_FILES and not rel_str.startswith(SKILL_HANDOFF_EXEMPT_PREFIXES):
                 leak_hits.append(f"Local handoff file present in workspace: {rel_str}")
             if fpath.suffix.lower() in {".png", ".jpg", ".svg", ".gds", ".oas", ".zip", ".gz", ".exe"}:
                 continue
@@ -472,29 +549,59 @@ def check_repo(
                     leak_hits.append(f"Potential secret ({label}) in {rel_str}")
             # Avoid false positives on this script's own regex definitions
             if rel_str != "scripts/check_project.py":
+                is_archived = _is_archived_rel(rel_str)
                 for label, pat in ABS_PATH_PATTERNS:
-                    if pat.search(text):
-                        leak_hits.append(f"Hardcoded user path ({label}) in {rel_str}")
+                    disallowed = any(not _is_allowed_system_path(m.group(0)) for m in pat.finditer(text))
+                    if disallowed:
+                        if is_archived:
+                            archived_path_notes.append(f"{rel_str} ({label})")
+                        else:
+                            leak_hits.append(f"Hardcoded user path ({label}) in {rel_str}")
     if leak_hits:
         errors.extend(leak_hits)
-    checks["leak_scan"] = {"ok": not leak_hits, "findings": len(leak_hits)}
+    for note in archived_path_notes:
+        warnings.append(f"Archived historical path string noted (non-blocking): {note}")
+    checks["leak_scan"] = {
+        "ok": not leak_hits,
+        "findings": len(leak_hits),
+        "archived_path_notes": len(archived_path_notes),
+    }
 
-    # 9. TOA directory hygiene & LF checks
+    # 9. TOA directory hygiene & LF checks (supports both flat toa-lib/ and nested paths.toa_lib)
     toa_roots: list[Path] = []
     toa_objects: list[Path] = []
-    scan_bases = [root / "toa-lib"]
+    configured_toa_lib = str(((proj or {}).get("paths") or {}).get("toa_lib") or "toa-lib").strip()
+    scan_bases: list[Path] = []
+    for cand_base in (root / configured_toa_lib, root / "toa-lib"):
+        if cand_base.is_dir() and cand_base.resolve() not in {b.resolve() for b in scan_bases}:
+            scan_bases.append(cand_base)
     examples_dir = root / "examples"
     if examples_dir.is_dir():
         for child in sorted(examples_dir.iterdir()):
-            if child.is_dir():
+            if child.is_dir() and child.resolve() not in {b.resolve() for b in scan_bases}:
                 scan_bases.append(child)
+
+    def _discover_toa_objects(base_dir: Path) -> list[Path]:
+        discovered: list[Path] = []
+        for dpath, dnames, _ in os.walk(base_dir):
+            dnames.sort()
+            kept: list[str] = []
+            for dname in dnames:
+                if dname in SKIP_DIRS or dname.startswith("."):
+                    continue
+                cand = Path(dpath) / dname
+                if TOA_OBJ_RE.match(dname):
+                    discovered.append(cand)
+                    # Do not recurse inside a TOA object directory
+                else:
+                    kept.append(dname)
+            dnames[:] = kept
+        return discovered
 
     for base in scan_bases:
         if not base.is_dir():
             continue
-        found_in_base = [
-            child for child in sorted(base.iterdir()) if child.is_dir() and TOA_OBJ_RE.match(child.name)
-        ]
+        found_in_base = _discover_toa_objects(base)
         if found_in_base:
             toa_roots.append(base)
             toa_objects.extend(found_in_base)
@@ -534,10 +641,19 @@ def check_repo(
     }
 
     effective_prefix = resolve_prefix(proj, prefix)
-    pdk_dir = resolve_pdk_dir(root, proj, None, effective_prefix)
+    pdk_dir = resolve_pdk_dir(root, proj, pdk_override, effective_prefix)
+    pdk_id = str(((proj or {}).get("pdk") or {}).get("id") or "").strip()
     rnl_symbols_dir: Path | None = None
+    pdk_symbol_packages: set[str] = set()
     if pdk_dir and (pdk_dir / "frontend" / "symbols").is_dir():
         rnl_symbols_dir = (pdk_dir / "frontend" / "symbols").resolve()
+        for rnl_pkg_file in sorted(rnl_symbols_dir.glob("*.rnl")):
+            try:
+                pkg_txt = rnl_pkg_file.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for m_pkg in re.findall(r'@PACKAGE\s*\(\s*name\s*=\s*"([^"]+)"', pkg_txt):
+                pdk_symbol_packages.add(m_pkg)
 
     # 10. Optional live `toa verify --types --json`
     resolved_toa = find_tool("toa", toa_bin, effective_prefix)
@@ -585,52 +701,115 @@ def check_repo(
     else:
         unchecked.append({"what": "toa verify --types", "why": "toa binary not found on PATH or PLAIN_ANALOG_HOME"})
 
-    # 11. Optional live `rnl check`
+    # 11. Optional live `rnl check` (Format 3 hierarchical library.rnl.json + standalone files)
     resolved_rnl = find_tool("rnl", rnl_bin, effective_prefix)
+    rnl_manifest = root / "library.rnl.json"
+    manifest_files: set[Path] = set()
+    rnl_results: list[dict[str, Any]] = []
+
+    def _rnl_has_issues(proc: subprocess.CompletedProcess[str]) -> tuple[bool, str]:
+        combined = (proc.stdout + "\n" + proc.stderr).strip()
+        has_bad = proc.returncode != 0 or bool(
+            re.search(r"(?i)\b(error|violation|warning)\b", combined)
+            and not re.search(r"(?i)0\s+errors?.*0\s+violations?.*0\s+warnings?", combined)
+        )
+        m_err = re.search(r"(?i)\berror[s]?:\s*(\d+)|\b(\d+)\s+error", combined)
+        m_vio = re.search(r"(?i)\bviolation[s]?:\s*(\d+)|\b(\d+)\s+violation", combined)
+        m_warn = re.search(r"(?i)\bwarning[s]?:\s*(\d+)|\b(\d+)\s+warning", combined)
+        if proc.returncode == 0 and (m_err or m_vio or m_warn):
+            n_err = int((m_err.group(1) or m_err.group(2)) if m_err else 0)
+            n_vio = int((m_vio.group(1) or m_vio.group(2)) if m_vio else 0)
+            n_warn = int((m_warn.group(1) or m_warn.group(2)) if m_warn else 0)
+            has_bad = (n_err + n_vio + n_warn) > 0
+        return has_bad, combined
+
+    def _is_standalone_rnl_package(pkg_name: str) -> bool:
+        low = pkg_name.lower()
+        if low.startswith("rnl-std-") or low.startswith("pdk-"):
+            return True
+        if pkg_name in pdk_symbol_packages:
+            return True
+        if pdk_id and low.startswith(pdk_id.lower()):
+            return True
+        if low.startswith(("mock", "sky130", "gf180")):
+            return True
+        return False
+
+    if rnl_manifest.is_file():
+        try:
+            mdata = json.loads(rnl_manifest.read_text(encoding="utf-8"))
+            for item in mdata.get("files") or []:
+                rel_p = item.get("path") if isinstance(item, dict) else (item if isinstance(item, str) else None)
+                if rel_p:
+                    manifest_files.add((root / rel_p).resolve())
+        except Exception:
+            pass
+
     rnl_files: list[Path] = []
+    historical_sealed_skipped = 0
+    cross_object_skipped = 0
     for base in scan_bases:
         if not base.is_dir():
             continue
         for ext in ("*.sp", "*.scs", "*.cir"):
             for sp in sorted(base.rglob(ext)):
+                if sp.resolve() in manifest_files:
+                    continue
+                if (
+                    rnl_manifest.is_file()
+                    and not all_sealed_rnl
+                    and any(SEALED_OBJ_RE.match(part) for part in sp.relative_to(base).parts)
+                ):
+                    historical_sealed_skipped += 1
+                    continue
                 try:
                     content = sp.read_text(encoding="utf-8")
                 except UnicodeDecodeError:
                     continue
-                if "@RNL" in content:
-                    rnl_files.append(sp)
+                if "@RNL" not in content:
+                    continue
+                # Files importing cross-object hierarchical packages (beyond rnl-std-* / active PDK)
+                # must be checked via Format 3 library.rnl.json or `toa ckt check`, not standalone.
+                pkgs = re.findall(r'@USE-PACKAGE\s*\(\s*name\s*=\s*"([^"]+)"', content)
+                if any(not _is_standalone_rnl_package(p) for p in pkgs):
+                    cross_object_skipped += 1
+                    continue
+                rnl_files.append(sp)
 
-    if resolved_rnl and rnl_files:
-        rnl_results: list[dict[str, Any]] = []
+    if resolved_rnl and (rnl_manifest.is_file() or rnl_files):
+        if rnl_manifest.is_file():
+            m_cmd = [resolved_rnl, "check", "--manifest", str(rnl_manifest), "--offline"]
+            proc = subprocess.run(m_cmd, capture_output=True, text=True, check=False)
+            has_bad, combined = _rnl_has_issues(proc)
+            rnl_results.append(
+                {
+                    "file": "library.rnl.json",
+                    "mode": "manifest",
+                    "manifest_files": len(manifest_files),
+                    "ok": not has_bad,
+                    "returncode": proc.returncode,
+                }
+            )
+            if has_bad:
+                errors.append(f"rnl check --manifest library.rnl.json reported issues:\n{combined}")
         for sp in rnl_files:
             rnl_cmd = [resolved_rnl, "check", str(sp)]
             if rnl_symbols_dir:
                 rnl_cmd.extend(["--path", str(rnl_symbols_dir)])
             proc = subprocess.run(rnl_cmd, capture_output=True, text=True, check=False)
-            combined = (proc.stdout + "\n" + proc.stderr).strip()
-            has_bad = proc.returncode != 0 or bool(
-                re.search(r"(?i)\b(error|violation|warning)\b", combined)
-                and not re.search(r"(?i)0\s+errors?.*0\s+violations?.*0\s+warnings?", combined)
-            )
-            # Parse explicit counts if printed by rnl 0.7.0
-            m_err = re.search(r"(?i)\berror[s]?:\s*(\d+)|\b(\d+)\s+error", combined)
-            m_vio = re.search(r"(?i)\bviolation[s]?:\s*(\d+)|\b(\d+)\s+violation", combined)
-            m_warn = re.search(r"(?i)\bwarning[s]?:\s*(\d+)|\b(\d+)\s+warning", combined)
-            if proc.returncode == 0 and (m_err or m_vio or m_warn):
-                n_err = int((m_err.group(1) or m_err.group(2)) if m_err else 0)
-                n_vio = int((m_vio.group(1) or m_vio.group(2)) if m_vio else 0)
-                n_warn = int((m_warn.group(1) or m_warn.group(2)) if m_warn else 0)
-                has_bad = (n_err + n_vio + n_warn) > 0
+            has_bad, combined = _rnl_has_issues(proc)
             rel_sp = sp.relative_to(root).as_posix()
-            rnl_results.append({"file": rel_sp, "ok": not has_bad, "returncode": proc.returncode})
+            rnl_results.append({"file": rel_sp, "mode": "standalone", "ok": not has_bad, "returncode": proc.returncode})
             if has_bad:
                 errors.append(f"rnl check reported issues on {rel_sp}:\n{combined}")
         checks["rnl_check"] = {
             "tool": resolved_rnl,
             "pdk_symbols_path": str(rnl_symbols_dir) if rnl_symbols_dir else None,
+            "historical_sealed_skipped": historical_sealed_skipped,
+            "cross_object_skipped": cross_object_skipped,
             "files": rnl_results,
         }
-    elif rnl_files:
+    elif rnl_manifest.is_file() or rnl_files:
         unchecked.append({"what": "rnl check", "why": "rnl binary not found on PATH or PLAIN_ANALOG_HOME"})
 
     # 12. Optional live `laylark check` on standalone .lyk files (external-slot files noted in unchecked)
@@ -691,13 +870,33 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="PlainAnalog toolchain prefix (contains bin/ and pdks/).",
     )
+    parser.add_argument(
+        "--pdk",
+        "--pdk-path",
+        dest="pdk_path",
+        default=None,
+        help="Override PDK pack directory (takes precedence over private/project PDK resolution).",
+    )
     parser.add_argument("--toa", default=None, help="Explicit path to toa binary.")
     parser.add_argument("--rnl", default=None, help="Explicit path to rnl binary.")
     parser.add_argument("--laylark", default=None, help="Explicit path to laylark binary.")
+    parser.add_argument(
+        "--all-sealed-rnl",
+        action="store_true",
+        help="Also run standalone rnl check on historical sealed TOA objects outside library.rnl.json.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
     args = parser.parse_args(argv)
 
-    result = check_repo(Path(args.root).resolve(), args.toa, args.rnl, args.laylark, args.prefix)
+    result = check_repo(
+        Path(args.root).resolve(),
+        args.toa,
+        args.rnl,
+        args.laylark,
+        args.prefix,
+        pdk_override=args.pdk_path,
+        all_sealed_rnl=args.all_sealed_rnl,
+    )
 
     if args.json:
         print(json.dumps(result, indent=2))

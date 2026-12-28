@@ -28,7 +28,17 @@ python /path/to/plain-analog-pdks/pdk.py device <pdk-id> nmos --json
 python /path/to/plain-analog-pdks/pdk.py check <pdk-id> --hashes --json
 ```
 
-When mounting an external read-only PDK via `pdk.path` in `project.yaml` that does not yet wrap a `pdk.json`, document its verified model file names, section names, terminal order, `W/L/nf` convention, `dbu`/`grid`, and layer table inside `PROJECT_BRIEF.md` (without committing proprietary PDK files or NDA-protected numbers into a public repository).
+### Cross-Host Out-of-Tree Private PDK Resolution
+
+To keep `project.yaml` portable across remote Linux servers and Windows/macOS workstations without committing host-specific paths or proprietary PDK files, `scripts/check_project.py` and `scripts/run_flow.py` resolve the active PDK directory in strict precedence order:
+
+1. Explicit CLI override (`--pdk <dir>` / `--pdk-path <dir>`)
+2. `$PLAIN_ANALOG_PRIVATE_PDK_HOME/<pdk.id>`
+3. `~/.plain-analog-private/pdks/<pdk.id>`
+4. `project.yaml -> pdk.path` (optional fallback for single-host mounts)
+5. `<toolchain.prefix>/pdks/<pdk.id>` (then `$PLAIN_ANALOG_HOME/pdks/<pdk.id>`, `~/.plain-analog/pdks/<pdk.id>`, `../pdks/<pdk.id>`)
+
+Store read-only local mirrors of private foundry PDKs under `~/.plain-analog-private/pdks/<pdk.id>` (or set `PLAIN_ANALOG_PRIVATE_PDK_HOME`) so every developer and CI runner resolves the same `pdk.id` automatically. When mounting an external PDK that does not yet wrap a `pdk.json`, document its verified model file names, section names, terminal order, `W/L/nf` convention, `dbu`/`grid`, and layer table inside `PROJECT_BRIEF.md` (without committing proprietary PDK files or NDA-protected numbers into a public repository).
 
 ## 2. Parameter-Callback Discipline
 

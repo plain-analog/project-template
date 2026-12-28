@@ -1,0 +1,780 @@
+#!/usr/bin/env python3
+"""Stdlib unit tests for scripts/check_project.py and scripts/run_flow.py."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parent
+sys.path.insert(0, str(SCRIPTS_DIR))
+
+import check_project  # noqa: E402
+import run_flow  # noqa: E402
+
+
+def _write_lf(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text.replace("\r\n", "\n"), encoding="utf-8", newline="\n")
+
+
+def _make_minimal_repo(root: Path, *, toa_lib: str = "toa-lib", extra_project_yaml: str = "") -> None:
+    _write_lf(root / ".gitattributes", "* -text\n")
+    _write_lf(
+        root / ".gitignore",
+        "runs/\nworkspace.source.jsonl\ntoa-run.json\neval-config.json\n*.raw\n*.tar.gz\n",
+    )
+    for rel in (
+        "AGENTS.md",
+        "README.md",
+        "LICENSE",
+        "PROJECT_BRIEF.md",
+        "docs/00-toolchain-and-setup.md",
+        "docs/01-pdk-and-devices.md",
+        "docs/02-multi-session-workflow.md",
+        "docs/03-stage-gates-and-guardrails.md",
+        "docs/04-review-and-reporting.md",
+    ):
+        _write_lf(root / rel, f"# {rel}\n")
+    _write_lf(
+        root / "project.yaml",
+        "\n".join(
+            [
+                "schema: plain-analog-project/1",
+                "name: unit-test-proj",
+                "title: Unit Test Project",
+                "toolchain:",
+                "  toa: '0.3.1'",
+                "pdk:",
+                "  id: demo-pdk",
+                "  maturity: placeholder",
+                "  path: ''",
+                "execution:",
+                "  simulator: {backend: ngspice}",
+                "  drc: {backend: pa-verify}",
+                "  lvs: {backend: pa-verify}",
+                "  pex: {backend: pa-verify}",
+                "paths:",
+                f"  toa_lib: {toa_lib}",
+                "  runs: runs",
+            ]
+        )
+        + ("\n" + extra_project_yaml.strip() + "\n" if extra_project_yaml.strip() else "\n"),
+    )
+    _write_lf(
+        root / "STATE.yaml",
+        "\n".join(
+            [
+                "schema: plain-analog-state/1",
+                "current_gate: G0",
+                "gates: {G0: pass, G1: pending, G2: pending, G3: pending, G4: pending, G5: pending}",
+                "tracks: {}",
+                "sealed_objects: {}",
+                "triage_log: []",
+                "open_risks: []",
+            ]
+        )
+        + "\n",
+    )
+    _write_lf(
+        root / "specs" / "targets.yaml",
+        "schema: plain-analog-targets/1\nmetrics:\n  gain: {min: 20.0}\n",
+    )
+
+
+def _make_shim(bin_dir: Path, name: str, py_script: Path) -> Path:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        shim = bin_dir / f"{name}.cmd"
+        shim.write_text(f'@echo off\r\n"{sys.executable}" -B "{py_script}" %*\r\n', encoding="utf-8")
+    else:
+        shim = bin_dir / name
+        shim.write_text(f'#!/bin/sh\n"{sys.executable}" -B "{py_script}" "$@"\n', encoding="utf-8")
+        shim.chmod(0o755)
+    return shim
+
+
+class TestCheckProject(unittest.TestCase):
+    def test_skill_handoff_exempt_but_secrets_enforced(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-skills-") as td:
+            root = Path(td)
+            _make_minimal_repo(root)
+            _write_lf(root / ".agents/skills/toa/examples/workspace.source.jsonl", '{"toa": "source/2"}\n')
+            _write_lf(root / ".claude/skills/laylark/examples/eval-config.json", "{}\n")
+            _write_lf(root / ".codex/skills/toa/toa-run.json", "{}\n")
+
+            res = check_project.check_repo(root, "__none__", "__none__", "__none__")
+            self.assertTrue(res["ok"], res["errors"])
+            self.assertEqual(res["checks"]["leak_scan"]["findings"], 0)
+
+            # Secret inside .agents/skills/ must still be caught with zero tolerance
+            fake_tok = "ghp_" + "A" * 24
+            _write_lf(root / ".agents/skills/toa/leaked.txt", f"token={fake_tok}\n")
+            res_sec = check_project.check_repo(root, None, None, None)
+            self.assertFalse(res_sec["ok"])
+            self.assertTrue(any("Potential secret (github_token)" in e for e in res_sec["errors"]))
+            (root / ".agents/skills/toa/leaked.txt").unlink()
+
+            # Handoff file outside skill dirs must still fail
+            _write_lf(root / "workspace.source.jsonl", '{"toa": "source/2"}\n')
+            res_ws = check_project.check_repo(root, None, None, None)
+            self.assertFalse(res_ws["ok"])
+            self.assertTrue(any("Local handoff file present in workspace" in e for e in res_ws["errors"]))
+
+    def test_nested_toa_lib_discovery_and_resolution(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-nested-") as td:
+            root = Path(td)
+            _make_minimal_repo(root, toa_lib="lib")
+            ckt_dir = root / "lib" / "subsys_a" / "ckt_draft-amp"
+            lay_dir = root / "lib" / "subsys_b" / "nested" / "lay_draft-amp"
+            _write_lf(ckt_dir / "toa.yaml", "toa: 1\ntype: ckt\ntitle: Amp\nlicense: MIT\n")
+            _write_lf(ckt_dir / "ckt.yaml", "form: transistor\nfiles:\n  netlist: [amp.sp]\n")
+            _write_lf(lay_dir / "toa.yaml", "toa: 1\ntype: lay\ntitle: Amp layout\nlicense: MIT\n")
+            _write_lf(lay_dir / "lay.yaml", "uses: {pdk: external}\n")
+            # Subdirectory inside a TOA object must NOT be treated as another TOA object
+            _write_lf(lay_dir / "src" / "main.lyk", "# layout\n")
+
+            _write_lf(
+                root / "library.source.jsonl",
+                "\n".join(
+                    [
+                        json.dumps({"toa": "source/2"}),
+                        json.dumps({"object": "ckt_draft-amp", "sources": [{"local": "lib/subsys_a/ckt_draft-amp"}]}),
+                    ]
+                )
+                + "\n",
+            )
+
+            res = check_project.check_repo(root, "__none__", "__none__", "__none__")
+            self.assertTrue(res["ok"], res["errors"])
+            self.assertEqual(res["checks"]["toa_hygiene"]["objects_checked"], 2)
+
+            # library.source.jsonl local-source lookup
+            self.assertEqual(
+                run_flow._resolve_toa_object_dir(root, root / "lib", "ckt_draft-amp"),
+                ckt_dir.resolve(),
+            )
+            # Recursive fallback scan under paths.toa_lib
+            self.assertEqual(
+                run_flow._resolve_toa_object_dir(root, root / "lib", "lay_draft-amp"),
+                lay_dir.resolve(),
+            )
+
+    def test_format3_rnl_manifest_and_all_sealed_flag(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-rnl-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            _make_minimal_repo(root, toa_lib="lib")
+
+            # Active draft in manifest, historical sealed outside manifest, and cross-object standalone file
+            active_sp = root / "lib" / "subsys" / "ckt_draft-active" / "top.sp"
+            _write_lf(active_sp.parent / "toa.yaml", "toa: 1\ntype: ckt\ntitle: Active\nlicense: MIT\n")
+            _write_lf(
+                active_sp,
+                '* Active\n* @RNL(type="header") { @VERSION("0.4"); @USE-PACKAGE(name="rnl-std-all", version="0.4"); }\n',
+            )
+            sealed_hash = "ckt_" + "a" * 40
+            sealed_sp = root / "lib" / "subsys" / sealed_hash / "old.sp"
+            _write_lf(sealed_sp.parent / "toa.yaml", "toa: 1\ntype: ckt\ntitle: Old\nlicense: MIT\n")
+            _write_lf(
+                sealed_sp,
+                '* Old\n* @RNL(type="header") { @VERSION("0.4"); @USE-PACKAGE(name="rnl-std-all", version="0.4"); }\n',
+            )
+            cross_sp = root / "lib" / "subsys" / "ckt_draft-parent" / "parent.sp"
+            _write_lf(cross_sp.parent / "toa.yaml", "toa: 1\ntype: ckt\ntitle: Parent\nlicense: MIT\n")
+            _write_lf(
+                cross_sp,
+                '* Parent\n* @RNL(type="header") { @VERSION("0.4"); @USE-PACKAGE(name="ifc_' + "b" * 40 + '", version="0.1"); }\n',
+            )
+            _write_lf(
+                root / "library.rnl.json",
+                json.dumps({"format": 3, "files": [{"path": "lib/subsys/ckt_draft-active/top.sp"}]}),
+            )
+
+            log_file = tmp / "rnl_calls.jsonl"
+            mock_rnl_py = tmp / "mock_rnl.py"
+            _write_lf(
+                mock_rnl_py,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        f"with open({str(log_file)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps(sys.argv[1:]) + '\\n')",
+                        "print('0 errors, 0 violations, 0 warnings, 0 hints')",
+                        "sys.exit(0)",
+                    ]
+                )
+                + "\n",
+            )
+            rnl_shim = _make_shim(tmp / "bin", "rnl", mock_rnl_py)
+
+            res_default = check_project.check_repo(root, "__none__", str(rnl_shim), "__none__", all_sealed_rnl=False)
+            self.assertTrue(res_default["ok"], res_default["errors"])
+            rnl_info = res_default["checks"]["rnl_check"]
+            self.assertEqual(rnl_info["historical_sealed_skipped"], 1)
+            self.assertEqual(rnl_info["cross_object_skipped"], 1)
+            self.assertEqual([f["file"] for f in rnl_info["files"]], ["library.rnl.json"])
+            self.assertEqual(rnl_info["files"][0]["mode"], "manifest")
+
+            # Opt-in --all-sealed-rnl checks the historical sealed file too
+            res_all = check_project.check_repo(root, "__none__", str(rnl_shim), "__none__", all_sealed_rnl=True)
+            self.assertTrue(res_all["ok"], res_all["errors"])
+            checked_files = [f["file"] for f in res_all["checks"]["rnl_check"]["files"]]
+            self.assertIn("library.rnl.json", checked_files)
+            self.assertIn(f"lib/subsys/{sealed_hash}/old.sp", checked_files)
+
+    def test_leak_scan_allowed_system_roots_and_archived_paths(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-leak-") as td:
+            root = Path(td)
+            shared_root = "/" + "home/" + "shared_eda/"
+            _make_minimal_repo(
+                root,
+                extra_project_yaml="\n".join(
+                    [
+                        "check:",
+                        f"  allowed_system_roots: ['{shared_root}']",
+                        "  archived_paths: ['models/archive/']",
+                    ]
+                ),
+            )
+            # Allowed generic POSIX and configured system roots pass cleanly
+            _write_lf(root / "models/ok.txt", f"tool=/opt/eda/bin\nshared={shared_root}pdk\n")
+            # Archived historical user path downgraded to non-blocking warning/note
+            hist_user_path = "/" + "home/" + "historian/" + "run.log"
+            _write_lf(root / "models/archive/old_card.md", f"legacy_log={hist_user_path}\n")
+
+            res = check_project.check_repo(root, "__none__", "__none__", "__none__")
+            self.assertTrue(res["ok"], res["errors"])
+            self.assertEqual(res["checks"]["leak_scan"]["findings"], 0)
+            self.assertEqual(res["checks"]["leak_scan"]["archived_path_notes"], 1)
+
+            # Disallowed personal path outside archived_paths still fails
+            bad_user_path = "/" + "home/" + "alice/" + "local.scs"
+            _write_lf(root / "models/bad.txt", f"p={bad_user_path}\n")
+            res_bad = check_project.check_repo(root, None, None, None)
+            self.assertFalse(res_bad["ok"])
+            self.assertTrue(any("Hardcoded user path (linux_home_path)" in e for e in res_bad["errors"]))
+            (root / "models/bad.txt").unlink()
+
+            # Secrets inside archived_paths remain zero-tolerance hard errors
+            fake_aws = "AKIA" + "0123456789ABCDEF"
+            _write_lf(root / "models/archive/secret.txt", f"key={fake_aws}\n")
+            res_sec = check_project.check_repo(root, None, None, None)
+            self.assertFalse(res_sec["ok"])
+            self.assertTrue(any("Potential secret (aws_key)" in e for e in res_sec["errors"]))
+
+    def test_cross_host_private_pdk_resolution_precedence(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-pdkres-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            root.mkdir()
+            p_cli = tmp / "p_cli"
+            p_env = tmp / "priv_env" / "my-pdk"
+            p_home = tmp / "fake_home" / ".plain-analog-private" / "pdks" / "my-pdk"
+            p_yaml = tmp / "p_yaml"
+            p_pref = tmp / "prefix" / "pdks" / "my-pdk"
+            for d in (p_cli, p_env, p_home, p_yaml, p_pref):
+                d.mkdir(parents=True)
+
+            proj = {"pdk": {"id": "my-pdk", "path": str(p_yaml)}}
+
+            with mock.patch.dict(os.environ, {"PLAIN_ANALOG_PRIVATE_PDK_HOME": str(tmp / "priv_env")}, clear=False):
+                with mock.patch.object(Path, "home", return_value=tmp / "fake_home"):
+                    # 1. Explicit CLI override wins
+                    self.assertEqual(
+                        check_project.resolve_pdk_dir(root, proj, str(p_cli), str(tmp / "prefix")),
+                        p_cli.resolve(),
+                    )
+                    # 2. $PLAIN_ANALOG_PRIVATE_PDK_HOME/<id> beats ~/.plain-analog-private & pdk.path
+                    self.assertEqual(
+                        check_project.resolve_pdk_dir(root, proj, None, str(tmp / "prefix")),
+                        p_env.resolve(),
+                    )
+                # 3. ~/.plain-analog-private/pdks/<id> beats pdk.path when env var absent
+                with mock.patch.dict(os.environ, {"PLAIN_ANALOG_PRIVATE_PDK_HOME": ""}, clear=False):
+                    with mock.patch.object(Path, "home", return_value=tmp / "fake_home"):
+                        self.assertEqual(
+                            check_project.resolve_pdk_dir(root, proj, None, str(tmp / "prefix")),
+                            p_home.resolve(),
+                        )
+                # 4. project.yaml -> pdk.path beats <prefix>/pdks/<id> when private dirs absent
+                with mock.patch.dict(os.environ, {"PLAIN_ANALOG_PRIVATE_PDK_HOME": ""}, clear=False):
+                    with mock.patch.object(Path, "home", return_value=tmp / "empty_home"):
+                        self.assertEqual(
+                            check_project.resolve_pdk_dir(root, proj, None, str(tmp / "prefix")),
+                            p_yaml.resolve(),
+                        )
+                        # 5. <prefix>/pdks/<id> used when pdk.path empty
+                        proj_no_path = {"pdk": {"id": "my-pdk", "path": ""}}
+                        self.assertEqual(
+                            check_project.resolve_pdk_dir(root, proj_no_path, None, str(tmp / "prefix")),
+                            p_pref.resolve(),
+                        )
+
+
+class TestRunFlow(unittest.TestCase):
+    def test_external_workspace_source_jsonl_spec51(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-ws-") as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            run_dir = repo / "runs" / "sim-01"
+            pdk = tmp / "pdk"
+            run_dir.mkdir(parents=True)
+            _write_lf(repo / "library.source.jsonl", '{"toa": "source/2"}\n')
+            _write_lf(pdk / "frontend" / "models" / "nested" / "models.lib", "* models\n")
+
+            ws_path = run_flow.write_workspace_list(run_dir, pdk, root=repo, external=True)
+            try:
+                # Must be placed strictly outside repo directory tree (Spec 5.1)
+                self.assertNotIn(repo.resolve(), ws_path.resolve().parents)
+                raw_bytes = ws_path.read_bytes()
+                self.assertNotIn(b"\r", raw_bytes)
+                recs = [json.loads(ln) for ln in raw_bytes.decode("utf-8").splitlines()]
+                self.assertEqual(recs[0], {"toa": "source/2"})
+                self.assertEqual(
+                    recs[1],
+                    {"include": "library.source.jsonl", "sources": [{"local": repo.resolve().as_posix()}]},
+                )
+                file_recs = {r["file"]: r["path"] for r in recs if "file" in r}
+                self.assertIn("models.lib", file_recs)
+                self.assertTrue(file_recs["models.lib"].endswith("/frontend/models/nested/models.lib"))
+            finally:
+                if ws_path.exists():
+                    ws_path.unlink()
+
+    def test_seancer_bundle_staging_and_corner_normalization(self) -> None:
+        # Generic corner normalizer
+        self.assertEqual(run_flow._normalize_seancer_corner("tt_5"), "tt")
+        self.assertEqual(run_flow._normalize_seancer_corner("ff_hv"), "ff")
+        self.assertEqual(run_flow._normalize_seancer_corner("ss_mos_18"), "ss")
+        self.assertEqual(run_flow._normalize_seancer_corner("sf_nom"), "sf")
+        self.assertEqual(run_flow._normalize_seancer_corner("fs_core"), "fs")
+        self.assertEqual(run_flow._normalize_seancer_corner("stat_mis_5"), "tt")
+        self.assertEqual(run_flow._normalize_seancer_corner("custom_sec", {"custom_sec": "ss"}), "ss")
+
+        with tempfile.TemporaryDirectory(prefix="pa-ut-bundle-") as td:
+            tmp = Path(td)
+            sim_dir = tmp / "assemble"
+            pdk_model = tmp / "ext_pdk" / "frontend" / "models" / "allModels.scs"
+            dut = sim_dir / "src" / "ckt-1234" / "dut.scs"
+            tb = sim_dir / "src" / "tbn-5678" / "tb.scs"
+            _write_lf(pdk_model, "// pdk model\n")
+            _write_lf(dut, "subckt dut a b\nends dut\n")
+            _write_lf(tb, "V0 a 0 vsource dc=1\n")
+            _write_lf(
+                sim_dir / "input.scs",
+                "\n".join(
+                    [
+                        "simulator lang=spectre",
+                        f'include "{pdk_model.resolve().as_posix()}" section=tt_5',
+                        f'include "{dut.resolve().as_posix()}"',
+                        f'include "{tb.resolve().as_posix()}"',
+                    ]
+                )
+                + "\n",
+            )
+            run_spec = {
+                "top": "input.scs",
+                "files": [
+                    {"path": "src/ckt-1234/dut.scs"},
+                    {"path": "src/tbn-5678/tb.scs"},
+                ],
+                "conditions": {
+                    "models": [{"file": "allModels.scs", "section": "tt_5", "path": pdk_model.resolve().as_posix()}]
+                },
+            }
+            bundle_dir = tmp / "seancer_bundle"
+            info = run_flow._stage_seancer_sim_bundle(sim_dir, run_spec, bundle_dir)
+            self.assertEqual(len(info["commented_model_includes"]), 1)
+            self.assertEqual(len(info["rewritten_includes"]), 2)
+            staged_top = (bundle_dir / "input.scs").read_text(encoding="utf-8")
+            self.assertIn("// [seancer-bundle] server-side PDK model omitted:", staged_top)
+            self.assertIn('include "src/ckt-1234/dut.scs"', staged_top)
+            self.assertIn('include "src/tbn-5678/tb.scs"', staged_top)
+            self.assertNotIn(str(tmp).replace("\\", "/"), staged_top)
+            self.assertTrue((bundle_dir / "src/ckt-1234/dut.scs").is_file())
+            self.assertTrue((bundle_dir / "src/tbn-5678/tb.scs").is_file())
+
+    def test_device_map_x_to_primitives_and_x_to_x_macro(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-dmap-") as td:
+            tmp = Path(td)
+            src_cdl = tmp / "orig.cdl"
+            orig_text = "\n".join(
+                [
+                    "* Mixed primitive and X-macro LVS device-map test",
+                    ".SUBCKT user_stage in out vdd vss",
+                    "XM1 out in vss vss / nmos_macro $W=4u $L=0.5u",
+                    "+ sa=0.5u sb=0.5u",
+                    ".ENDS user_stage",
+                    ".SUBCKT top in out vdd vss",
+                    "XM1 n1 in vss vss / nmos_macro wr=8u lr=0.6u sa=0.4u",
+                    "XR1 n1 out vss / res3_macro w=2u l=10u",
+                    "XD1 out vss / dio_macro area=4p",
+                    "XHV1 vdd out n1 vss / hv_mos_macro w=12u l=2u sa=0.6u",
+                    "XU1 in out vdd vss / user_stage",
+                    ".ENDS top",
+                ]
+            ) + "\n"
+            _write_lf(src_cdl, orig_text)
+
+            dmap = tmp / "device_map.json"
+            _write_lf(
+                dmap,
+                json.dumps(
+                    {
+                        "schema": "plain-analog-lvs-device-map/1",
+                        "mappings": {
+                            "nmos_macro": {
+                                "prefix": "M",
+                                "lvs_device": "nmos_lvs",
+                                "terminals": 4,
+                                "drop_params": ["sa", "sb"],
+                                "rename_params": {"wr": "w", "lr": "l"},
+                            },
+                            "res3_macro": {
+                                "prefix": "R",
+                                "lvs_device": "rpoly_lvs",
+                                "terminals": 3,
+                            },
+                            "dio_macro": {
+                                "prefix": "D",
+                                "lvs_device": "ndio_lvs",
+                                "terminals": 2,
+                            },
+                            "hv_mos_macro": {
+                                "prefix": "X",
+                                "lvs_device": "hv_mos_lvs_subckt",
+                                "terminals": 4,
+                                "drop_params": ["sa"],
+                            },
+                            # Must NOT clobber user-defined .SUBCKT user_stage in same netlist
+                            "user_stage": {
+                                "prefix": "X",
+                                "lvs_device": "should_not_apply",
+                            },
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            out_cdl = tmp / "mapped.cdl"
+            res = run_flow._apply_lvs_device_map(src_cdl, dmap, out_cdl, lvs_format="cdl")
+            self.assertEqual(res["rewritten_instances"], 5)
+            # Original netlist must remain untouched
+            self.assertEqual(src_cdl.read_text(encoding="utf-8"), orig_text)
+            lines = out_cdl.read_text(encoding="utf-8").splitlines()
+            self.assertIn("M1 out in vss vss nmos_lvs W=4u L=0.5u", lines)
+            self.assertIn("M1 n1 in vss vss nmos_lvs w=8u l=0.6u", lines)
+            self.assertIn("R1 n1 out vss rpoly_lvs w=2u l=10u", lines)
+            self.assertIn("D1 out vss ndio_lvs area=4p", lines)
+            # X -> X preserves X prefix and CDL '/' delimiter while renaming target and dropping sa
+            self.assertIn("XHV1 vdd out n1 vss / hv_mos_lvs_subckt w=12u l=2u", lines)
+            # User-defined subcircuit call preserved intact
+            self.assertIn("XU1 in out vdd vss / user_stage", lines)
+
+    def test_native_external_laylark_mount(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-native-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            pdk = tmp / "ext_pdk"
+            (pdk / "backend" / "laylark" / "tech").mkdir(parents=True)
+            (pdk / "backend" / "laylark" / "native").mkdir(parents=True)
+            _make_minimal_repo(root, toa_lib="lib")
+            lay_dir = root / "lib" / "subsys" / "lay_draft-nat"
+            _write_lf(lay_dir / "toa.yaml", "toa: 1\ntype: lay\ntitle: Native\nlicense: MIT\n")
+            _write_lf(lay_dir / "lay.yaml", "uses:\n  pdk: external\n  native: external\n")
+
+            mock_toa_py = tmp / "mock_toa.py"
+            _write_lf(mock_toa_py, "import json, sys\nprint(json.dumps({'kind': 'result', 'ok': True}))\n")
+            toa_shim = _make_shim(tmp / "bin", "toa", mock_toa_py)
+
+            p = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--pdk",
+                    str(pdk),
+                    "--toa",
+                    str(toa_shim),
+                    "--json",
+                    "layout",
+                    "--lay",
+                    "lay_draft-nat",
+                    "--dry-run",
+                    "--run-id",
+                    "ut-nat-dry",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            out = json.loads(p.stdout)
+            asm_cmd = out["steps"][0]["cmd"]
+            self.assertIn(f"pdk={(pdk / 'backend' / 'laylark' / 'tech').resolve()}", asm_cmd)
+            self.assertIn(f"native={(pdk / 'backend' / 'laylark' / 'native').resolve()}", asm_cmd)
+
+    def test_calibre_pex_extract_usage_guard_and_cleanup_raw(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-seancer-") as td:
+            tmp = Path(td)
+            pdk = tmp / "pdk"
+            _write_lf(
+                pdk / "verification" / "calibre.json",
+                json.dumps({"schema": "private-calibre-seancer/1", "jobs": {"pex": {"default_extract": "rcc"}}}),
+            )
+            self.assertEqual(run_flow._resolve_calibre_pex_extract(pdk, {}, None), "rcc")
+            self.assertEqual(run_flow._resolve_calibre_pex_extract(pdk, {"extract": "rc"}, None), "rc")
+            self.assertEqual(run_flow._resolve_calibre_pex_extract(pdk, {"extract": "rc"}, "c"), "c")
+
+            mock_seancer_py = tmp / "mock_seancer.py"
+            cmd_log = tmp / "seancer_cmds.jsonl"
+            _write_lf(
+                mock_seancer_py,
+                "\n".join(
+                    [
+                        "import json, os, sys, tarfile",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        f"with open({str(cmd_log)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps(args) + '\\n')",
+                        "usage_mode = os.environ.get('MOCK_USAGE', 'ok')",
+                        "if 'usage' in args:",
+                        "    if usage_mode == 'unsupported':",
+                        "        sys.exit(2)",
+                        "    if usage_mode == 'blocked':",
+                        "        print(json.dumps({'ok': True, 'unit': 'cpu-min', 'cap': 6000, 'balance': 0, 'can_submit': False, 'in_debt': True}))",
+                        "        sys.exit(0)",
+                        "    if usage_mode == 'low':",
+                        "        print(json.dumps({'ok': True, 'unit': 'cpu-min', 'cap': 6000, 'balance': 50, 'can_submit': True, 'in_debt': False}))",
+                        "        sys.exit(0)",
+                        "    print(json.dumps({'ok': True, 'unit': 'cpu-min', 'cap': 6000, 'balance': 5000, 'can_submit': True, 'in_debt': False}))",
+                        "    sys.exit(0)",
+                        "if 'result' in args:",
+                        "    out_dir = Path(args[args.index('-o') + 1])",
+                        "    out_dir.mkdir(parents=True, exist_ok=True)",
+                        "    raw_tmp = out_dir / 'sim.raw'",
+                        "    raw_tmp.write_text('dummy', encoding='utf-8')",
+                        "    with tarfile.open(out_dir / 'raw.tar.gz', 'w:gz') as tf:",
+                        "        tf.add(raw_tmp, arcname='sim.raw')",
+                        "    raw_tmp.unlink()",
+                        "    print(json.dumps({'ok': True, 'handle': 'gw/tsk_1', 'summary': {'ok': True}}))",
+                        "    sys.exit(0)",
+                        "print(json.dumps({'ok': True, 'handle': 'gw/tsk_1', 'state': 'succeeded', 'verdict': 'pass'}))",
+                        "sys.exit(0)",
+                    ]
+                )
+                + "\n",
+            )
+            seancer_shim = _make_shim(tmp / "bin", "seancer", mock_seancer_py)
+
+            # 1. Quota blocked (can_submit=False) prevents submission
+            with mock.patch.dict(os.environ, {"MOCK_USAGE": "blocked"}, clear=False):
+                st, info, _ = run_flow._submit_seancer_job(
+                    seancer_bin=str(seancer_shim),
+                    job_kind="layout.calibre-pex@1",
+                    inputs=[],
+                    sets=[("extract", "rcc")],
+                    run_id="r-blk",
+                    cfg={},
+                    wait="10s",
+                    fetch_mode="none",
+                    fetch_dir=tmp / "out1",
+                    cwd=tmp,
+                    dry_run=False,
+                    step_prefix="pex",
+                )
+                self.assertEqual(st, "failed")
+                self.assertIn("can_submit=false", info["error"])
+
+            # 2. Balance below --min-budget-cpu-min blocks cleanly
+            with mock.patch.dict(os.environ, {"MOCK_USAGE": "low"}, clear=False):
+                st, info, _ = run_flow._submit_seancer_job(
+                    seancer_bin=str(seancer_shim),
+                    job_kind="layout.calibre-pex@1",
+                    inputs=[],
+                    sets=[("extract", "rcc")],
+                    run_id="r-low",
+                    cfg={},
+                    wait="10s",
+                    fetch_mode="none",
+                    fetch_dir=tmp / "out2",
+                    cwd=tmp,
+                    dry_run=False,
+                    step_prefix="pex",
+                    min_budget_cpu_min=100.0,
+                )
+                self.assertEqual(st, "failed")
+                self.assertIn("below --min-budget-cpu-min", info["error"])
+
+            # 3. Older client (usage rc=2) degrades gracefully and submits
+            with mock.patch.dict(os.environ, {"MOCK_USAGE": "unsupported"}, clear=False):
+                st, info, _ = run_flow._submit_seancer_job(
+                    seancer_bin=str(seancer_shim),
+                    job_kind="layout.calibre-pex@1",
+                    inputs=[],
+                    sets=[("extract", "rcc")],
+                    run_id="r-old",
+                    cfg={},
+                    wait="10s",
+                    fetch_mode="auto",
+                    fetch_dir=tmp / "out3",
+                    cwd=tmp,
+                    dry_run=False,
+                    step_prefix="pex",
+                )
+                self.assertEqual(st, "verified")
+                self.assertTrue((tmp / "out3" / "raw.tar.gz").is_file())
+
+            # 4. Verify verify --kind pex --submit forwards calibre.json default_extract=rcc
+            root = tmp / "proj_pex"
+            _make_minimal_repo(root)
+            _write_lf(
+                root / "project.yaml",
+                "\n".join(
+                    [
+                        "schema: plain-analog-project/1",
+                        "name: pex-sub",
+                        "title: PEX Submit",
+                        "toolchain: {}",
+                        f"pdk: {{id: ext-demo, maturity: release, path: {pdk.as_posix()}}}",
+                        "execution:",
+                        f"  simulator: {{backend: seancer, command: {seancer_shim.as_posix()}, job_type: sim.spectre@1}}",
+                        f"  drc: {{backend: seancer, command: {seancer_shim.as_posix()}, job_type: layout.calibre-drc@1}}",
+                        f"  lvs: {{backend: seancer, command: {seancer_shim.as_posix()}, job_type: layout.calibre-lvs@1}}",
+                        f"  pex: {{backend: seancer, command: {seancer_shim.as_posix()}, job_type: layout.calibre-pex@1}}",
+                        "paths: {runs: runs}",
+                    ]
+                )
+                + "\n",
+            )
+            gds = tmp / "top.gds"
+            gds.write_bytes(b"GDS")
+            sch = tmp / "top.cdl"
+            _write_lf(sch, ".SUBCKT top a b\n.ENDS\n")
+            cmd_log.unlink(missing_ok=True)
+            with mock.patch.dict(os.environ, {"MOCK_USAGE": "ok"}, clear=False):
+                p_pex = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(SCRIPTS_DIR / "run_flow.py"),
+                        "--root",
+                        str(root),
+                        "--json",
+                        "verify",
+                        "--kind",
+                        "pex",
+                        "--gds",
+                        str(gds),
+                        "--schematic",
+                        str(sch),
+                        "--top",
+                        "top",
+                        "--submit",
+                        "--wait",
+                        "10s",
+                        "--run-id",
+                        "ut-pex-rcc",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(p_pex.returncode, 0, p_pex.stdout + p_pex.stderr)
+                logged_cmds = [json.loads(ln) for ln in cmd_log.read_text(encoding="utf-8").splitlines()]
+                run_cmds = [c for c in logged_cmds if "run" in c]
+                self.assertTrue(run_cmds and "extract=rcc" in run_cmds[-1], logged_cmds)
+
+            # 5. Verify sim --submit --allow-analyze --cleanup-raw removes raw.tar.gz after analysis
+            analyze_py = tmp / "an.py"
+            _write_lf(
+                analyze_py,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        "out_dir = Path(sys.argv[2])",
+                        "out_dir.mkdir(parents=True, exist_ok=True)",
+                        "(out_dir / 'metrics.json').write_text(json.dumps({'dc_gain_db': 42.0}), encoding='utf-8')",
+                    ]
+                )
+                + "\n",
+            )
+            mock_toa_sim = tmp / "mock_toa_sim.py"
+            _write_lf(
+                mock_toa_sim,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        "out_dir = Path(args[args.index('-o') + 1])",
+                        "out_dir.mkdir(parents=True, exist_ok=True)",
+                        "(out_dir / 'input.scs').write_text('simulator lang=spectre\\n', encoding='utf-8')",
+                        "run_json = {",
+                        "  'top': 'input.scs', 'files': [],",
+                        "  'simulator': {'results': 'results', 'format': 'psfascii'},",
+                        f"  'analysis': {{'entry': {str(analyze_py)!r}}},",
+                        "  'conditions': {'models': [{'file': 'm.scs', 'section': 'tt_5'}], 'options': {'temp': 27}}",
+                        "}",
+                        "(out_dir / 'toa-run.json').write_text(json.dumps(run_json), encoding='utf-8')",
+                        "print(json.dumps({'kind': 'result', 'ok': True}))",
+                    ]
+                )
+                + "\n",
+            )
+            toa_sim_shim = _make_shim(tmp / "bin", "toa", mock_toa_sim)
+            cmd_log.unlink(missing_ok=True)
+            with mock.patch.dict(os.environ, {"MOCK_USAGE": "ok"}, clear=False):
+                p_sim = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(SCRIPTS_DIR / "run_flow.py"),
+                        "--root",
+                        str(root),
+                        "--toa",
+                        str(toa_sim_shim),
+                        "--json",
+                        "sim",
+                        "--tpl",
+                        "tpl_draft-demo",
+                        "--submit",
+                        "--wait",
+                        "10s",
+                        "--allow-analyze",
+                        "--cleanup-raw",
+                        "--run-id",
+                        "ut-sim-clean",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(p_sim.returncode, 0, p_sim.stdout + p_sim.stderr)
+                sim_out = json.loads(p_sim.stdout)
+                self.assertEqual(sim_out["status"], "verified")
+                self.assertEqual(sim_out["metrics"], {"dc_gain_db": 42.0})
+                self.assertEqual(sim_out.get("cleaned_raw_archives"), ["raw.tar.gz"])
+                res_dir = Path(sim_out["run_dir"]) / "assemble" / "results"
+                self.assertFalse((res_dir / "raw.tar.gz").exists())
+                logged_cmds = [json.loads(ln) for ln in cmd_log.read_text(encoding="utf-8").splitlines()]
+                sim_run_cmds = [c for c in logged_cmds if "run" in c]
+                self.assertTrue(sim_run_cmds, logged_cmds)
+                self.assertIn("corner=tt", sim_run_cmds[-1])
+                self.assertIn("format=psfascii", sim_run_cmds[-1])
+                self.assertIn("engine=aps", sim_run_cmds[-1])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -24,7 +24,7 @@ These rules prevent silent electrical invalidation and benchmark gaming:
    - In RNL 0.4, never apply `priority="disabled"` to a semantic structure (`@AS $DIFFERENTIAL_PAIR_N`, `$CURRENT_MIRROR_P`, etc.) to hide a violation; fix the circuit or roles instead.
    - In Laylark 0.2, never waive broad layers or whole cells. Every `waiver(...)` must state a concrete reason, bind a narrow `region` or `path`, specify a small `max_hits`, and be reported explicitly in the G4 audit.
 5. **No Silent Subcell Skips**: Default `laylark build --check` uses `--check-level auto`, which can skip subcell assertions and still return exit `0` on violations. G4 requires `--check-level full --fail-on violation,unchecked` plus offline `laylark assert`.
-6. **Non-Mutating LVS CDL & Device-Map Translation**: Some external PDKs model transistors as macro-model subcircuits (`X... <macro_model>`) in simulation while LVS decks expect primitive statements (`M... <lvs_device>`) in SPICE or CDL netlists. Never mutate the sealed `ckt` netlist or maintain a hand-edited parallel LVS netlist. Instead, run `scripts/run_flow.py verify --lvs-format spice|cdl` with an optional declarative `verification/lvs/device_map.json` (auto-discovered from project or PDK, or passed via `--device-map`) that translates only the assembled run-local LVS netlist:
+6. **Non-Mutating LVS CDL & Device-Map Translation**: Some external PDKs model transistors or multi-terminal high-voltage/passive devices as macro-model subcircuits (`X... <macro_model>`) in simulation while LVS decks expect either single-letter primitives (`M`/`R`/`D`/`C`) or renamed `X` subcircuit macro calls (`X... <lvs_subckt>`) in SPICE or CDL netlists. Never mutate the sealed `ckt` netlist or maintain a hand-edited parallel LVS netlist, and keep Spectre simulation staging cleanly decoupled from LVS CDL translation. Run `scripts/run_flow.py verify --lvs-format spice|cdl` with an optional declarative `verification/lvs/device_map.json` (auto-discovered from project or PDK, or passed via `--device-map`) that translates only the assembled run-local LVS netlist (`X -> M/R/D/C` or `X -> X`, never clobbering user `.subckt` definitions):
    ```json
    {
      "schema": "plain-analog-lvs-device-map/1",
@@ -35,6 +35,12 @@ These rules prevent silent electrical invalidation and benchmark gaming:
          "terminals": 4,
          "drop_params": ["sa", "sb"],
          "rename_params": {"wr": "w", "lr": "l"}
+       },
+       "hv_mos_macro": {
+         "prefix": "X",
+         "lvs_device": "hv_mos_lvs",
+         "terminals": 4,
+         "drop_params": ["sa", "sb"]
        }
      }
    }
@@ -43,8 +49,8 @@ These rules prevent silent electrical invalidation and benchmark gaming:
 ## 3. Compute, Scheduling, and Safety Guardrails
 
 1. **Smoke Test Before Sweeps**: Always run and inspect a single nominal corner (`tt`, `27 C`) smoke simulation and confirm DC operating points and convergence before launching multi-corner PVT grids or Monte Carlo ensembles.
-2. **Idempotent Isolated Run Directories**: Write every assembled run (`toa-run.json`, `eval-config.json`, netlists, logs, GDS outputs) into a dedicated `runs/<run-id>/` directory outside `toa-lib/`. Keep Laylark `--out-dir` strictly disjoint from all source, netlist, GDS, and config paths (overlap exits `4`). Never mutate an official `kind: "run"` directory after assembly.
-3. **No Active Polling Loops**: Never spin in shell `sleep` loops waiting for long local or remote (`seancer`) jobs. `scripts/run_flow.py` defaults `backend: seancer` to a safe non-executing handoff (`status: "handoff"`, exit `2`); pass explicit `--submit` (and optional `--wait <dur>`) to submit jobs with idempotent `--run-id`, and resume pending handles via `seancer wait` / `seancer events` rather than polling `status`.
+2. **Idempotent Isolated Run Directories**: Write every assembled run (`toa-run.json`, `eval-config.json`, netlists, logs, GDS outputs) into a dedicated `runs/<run-id>/` directory outside `toa-lib/` (with machine-local `workspace.source.jsonl` placed outside library directories per TOA 0.3.1 Spec 5.1). Keep Laylark `--out-dir` strictly disjoint from all source, netlist, GDS, and config paths (overlap exits `4`). Never mutate an official `kind: "run"` directory after assembly.
+3. **No Active Polling Loops & Quota/Disk Hygiene**: Never spin in shell `sleep` loops waiting for long local or remote (`seancer`) jobs. `scripts/run_flow.py` defaults `backend: seancer` to a safe non-executing handoff (`status: "handoff"`, exit `2`); pass explicit `--submit` (and optional `--wait <dur>`, `--min-budget-cpu-min <N>`, `--cleanup-raw`) to run a pre-flight `seancer usage` quota check, stage a path-free relative bundle, submit jobs with idempotent `--run-id`, and resume pending handles via `seancer wait` / `seancer events` rather than polling `status`.
 4. **Bounded Checker Budgets**: On large hierarchical layouts, pass explicit `--max-occurrences N` and `--max-check-work N` (or set `resource_limits` in `eval-config.json`) on `laylark build --check`, `deliver --check`, or `assert`. If a `resource_abort` (exit `2`) occurs, treat the run as incomplete—never as passing.
 5. **Untrusted Object & NDA Discipline**:
    - Never run a fetched `analyze.entry` script or connect to an unapproved TOA host (`--allow-host` / `-y`) without human consent.

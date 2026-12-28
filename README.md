@@ -26,7 +26,8 @@ A plain-text, AI-native analog and mixed-signal (AMS) IC project template built 
 ├── reports/                    # Evidence-backed spec comparison & audit reports
 ├── scripts/
 │   ├── check_project.py        # Self-check for repo hygiene, schemas, TOA, and RNL
-│   └── run_flow.py             # Thin execution runner reading project.yaml
+│   ├── run_flow.py             # Thin execution runner reading project.yaml
+│   └── test_project_scripts.py # Stdlib unit tests for check_project.py & run_flow.py
 └── examples/ota-5t-mock/       # Complete 5-transistor OTA reference example (mock180)
 ```
 
@@ -57,7 +58,7 @@ A plain-text, AI-native analog and mixed-signal (AMS) IC project template built 
 
 By default, `project.yaml` targets the clean-room MIT **`mock180`** reference PDK (part of the 8-PDK lineup in `plain-analog/pdks`: 6 synthetic MIT packs `mock180`–`mock28` plus zero-Magic open foundry packs `sky130A` and `gf180mcuD`, each shipping 21 core mixed-signal `stdcells/` and `verification/pex/stack.json`) with local `ngspice` simulation and `pa-verify` headless DRC/LVS/PEX (`python scripts/run_flow.py verify --kind all`). To switch to a local read-only foundry or open-source PDK and/or a remote execution cluster:
 
-1. Set `pdk.id` and uncomment `pdk.path` in `project.yaml` (or map external model/device files in your local untracked `workspace.source.jsonl`).
+1. Set `pdk.id` in `project.yaml` and place your read-only external PDK pack out-of-tree at `$PLAIN_ANALOG_PRIVATE_PDK_HOME/<pdk.id>` or `~/.plain-analog-private/pdks/<pdk.id>` (cross-host resolution precedence: `--pdk` > `$PLAIN_ANALOG_PRIVATE_PDK_HOME/<id>` > `~/.plain-analog-private/pdks/<id>` > `project.yaml -> pdk.path` > `<prefix>/pdks/<id>`). This lets Linux servers and Windows/macOS workstations share the exact same `project.yaml` without host-specific paths.
 2. Switch `execution.simulator`, `execution.drc`, `execution.lvs`, or `execution.pex` to `seancer` or `custom`.
 3. Never commit external PDK files, private server addresses, credentials, `workspace.source.jsonl`, `toa-run.json`, or `eval-config.json` into Git. See [docs/00-toolchain-and-setup.md](docs/00-toolchain-and-setup.md) and [docs/01-pdk-and-devices.md](docs/01-pdk-and-devices.md).
 

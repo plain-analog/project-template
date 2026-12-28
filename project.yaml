@@ -17,7 +17,9 @@ pdk:
   maturity: placeholder
   # Optional read-only path to an external local PDK pack conforming to
   # plain-analog-pdk/1 (or a local private PDK directory mounted out-of-tree).
-  # Leave empty to resolve from <toolchain.prefix>/pdks/<id> or ../pdks/<id>.
+  # Cross-host resolution order:
+  #   --pdk > $PLAIN_ANALOG_PRIVATE_PDK_HOME/<id> > ~/.plain-analog-private/pdks/<id>
+  #         > pdk.path > <toolchain.prefix>/pdks/<id> > ../pdks/<id>
   # Never commit proprietary PDK files or secrets into this repository.
   path: ""
   corners:
@@ -52,12 +54,18 @@ execution:
 # pdk:
 #   id: external-foundry-pdk
 #   maturity: release
-#   path: /readonly/pdks/external-foundry-pdk
+#   # Prefer out-of-tree $PLAIN_ANALOG_PRIVATE_PDK_HOME/<id> or ~/.plain-analog-private/pdks/<id>
+#   # on workstations instead of hardcoding host-specific paths here.
+#   path: ""
+#   # Optional section-to-corner overrides (built-in normalizer handles tt_*/ss_*/ff_*/sf_*/fs_* and stat_mis* -> tt):
+#   corner_map: {}
 # execution:
 #   simulator:
 #     backend: seancer
 #     command: seancer
 #     job_type: sim.spectre@1
+#     format: psfascii
+#     engine: aps
 #   drc:
 #     backend: seancer
 #     command: seancer
@@ -67,12 +75,18 @@ execution:
 #     command: seancer
 #     job_type: layout.calibre-lvs@1
 #     format: cdl
-#     # Optional declarative macro->primitive LVS map (auto-checks verification/lvs/device_map.json):
+#     # Optional declarative macro->primitive/subckt LVS map (auto-checks verification/lvs/device_map.json):
 #     device_map: ""
 #   pex:
 #     backend: seancer
 #     command: seancer
 #     job_type: layout.calibre-pex@1
+#     extract: rcc
+#
+# Optional check_project.py leak-scan tuning (secrets & local handoffs always stay zero-tolerance):
+# check:
+#   allowed_system_roots: ["/opt/", "/usr/"]
+#   archived_paths: []
 
 paths:
   toa_lib: toa-lib

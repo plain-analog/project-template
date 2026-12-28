@@ -19,12 +19,15 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -78,10 +81,101 @@ def _is_valid_toa_filename(name: str) -> bool:
     return stem not in RESERVED_WIN_STEMS
 
 
-def write_workspace_list(run_dir: Path, pdk_dir: Path | None) -> Path:
-    """Create a run-local workspace.source.jsonl scanning frontend/models/** recursively."""
-    ws_path = run_dir / "workspace.source.jsonl"
+def _resolve_toa_object_dir(root: Path, lib_dir: Path, obj_ref: str) -> Path | None:
+    """Resolve a TOA object directory across flat toa-lib/ or nested multi-subsystem trees."""
+    direct = lib_dir / obj_ref
+    if direct.is_dir():
+        return direct.resolve()
+    cand_root = root / obj_ref
+    if cand_root.is_dir():
+        return cand_root.resolve()
+
+    index_candidates: list[Path] = []
+    for cand_idx in (root / "library.source.jsonl", lib_dir / "library.source.jsonl"):
+        if cand_idx.is_file() and cand_idx.resolve() not in {p.resolve() for p in index_candidates}:
+            index_candidates.append(cand_idx)
+
+    for src_idx in index_candidates:
+        base_dir = src_idx.parent
+        for raw in src_idx.read_text(encoding="utf-8", errors="replace").splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if rec.get("object") != obj_ref:
+                continue
+            if rec.get("path"):
+                p = (base_dir / str(rec["path"])).resolve()
+                if p.is_dir():
+                    return p
+            for src in rec.get("sources") or []:
+                if isinstance(src, dict) and src.get("local"):
+                    p = (base_dir / str(src["local"])).resolve()
+                    if p.is_dir():
+                        return p
+
+    if lib_dir.is_dir():
+        for match in sorted(lib_dir.rglob(obj_ref)):
+            if match.is_dir() and (match / "toa.yaml").is_file():
+                return match.resolve()
+    return None
+
+
+def _normalize_seancer_corner(section: str, corner_map: dict[str, Any] | None = None) -> str:
+    """Normalize multi-section model corner names (e.g. tt_5, stat_mis_5) to canonical corner tags."""
+    raw = section.strip()
+    if not raw:
+        return raw
+    if isinstance(corner_map, dict):
+        if raw in corner_map:
+            return str(corner_map[raw]).strip()
+        raw_low = raw.lower()
+        for k, v in corner_map.items():
+            if str(k).strip().lower() == raw_low:
+                return str(v).strip()
+    low = raw.lower()
+    if low.startswith("stat_mis"):
+        return "tt"
+    m = re.match(r"^(tt|ff|ss|sf|fs)(?:_.*)?$", low)
+    if m:
+        return m.group(1)
+    return raw
+
+
+def write_workspace_list(
+    run_dir: Path,
+    pdk_dir: Path | None,
+    root: Path | None = None,
+    *,
+    external: bool = True,
+) -> Path:
+    """Create a TOA 0.3.1 Spec 5.1 compliant workspace.source.jsonl outside library directories.
+
+    Places the file under `<tempdir>/plain-analog-ws/` when `external=True` so `toa` honors
+    machine-local `file` lines even when the repository root holds `library.source.jsonl`.
+    """
+    if external:
+        ws_dir = Path(tempfile.gettempdir()) / "plain-analog-ws"
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        tag = hashlib.sha1(str(run_dir.resolve()).encode("utf-8")).hexdigest()[:8]
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", run_dir.name)
+        ws_path = ws_dir / f"{safe_name}-{tag}.workspace.source.jsonl"
+    else:
+        ws_path = run_dir / "workspace.source.jsonl"
+
     lines = [json.dumps({"toa": "source/2"})]
+    if root is not None and (root / "library.source.jsonl").is_file():
+        lines.append(
+            json.dumps(
+                {
+                    "include": "library.source.jsonl",
+                    "sources": [{"local": root.resolve().as_posix()}],
+                }
+            )
+        )
     if pdk_dir and pdk_dir.is_dir():
         models_dir = pdk_dir / "frontend" / "models"
         if models_dir.is_dir():
@@ -138,7 +232,7 @@ def resolve_pdk_maturity(project: dict[str, Any], pdk_dir: Path | None) -> str:
 
 
 def _apply_pdk_maturity_to_eval_config(eval_cfg: Path, pdk_maturity: str) -> None:
-    """Declare maturity='placeholder' on the mounted @pdk root in eval-config.json."""
+    """Declare maturity='placeholder' on mounted @pdk / @native roots in eval-config.json."""
     if pdk_maturity != "placeholder" or not eval_cfg.is_file():
         return
     cfg = json.loads(eval_cfg.read_text(encoding="utf-8"))
@@ -149,8 +243,10 @@ def _apply_pdk_maturity_to_eval_config(eval_cfg: Path, pdk_maturity: str) -> Non
     for root_spec in roots.values():
         if isinstance(root_spec, dict):
             mounts = root_spec.get("mounts")
-            if isinstance(mounts, dict) and isinstance(mounts.get("pdk"), str):
-                pdk_root_ids.add(mounts["pdk"])
+            if isinstance(mounts, dict):
+                for slot in ("pdk", "native"):
+                    if isinstance(mounts.get(slot), str):
+                        pdk_root_ids.add(mounts[slot])
     changed = False
     for rid in pdk_root_ids:
         target = roots.get(rid)
@@ -196,8 +292,29 @@ def resolve_laylark_pdk_root(pdk_dir: Path | None) -> Path | None:
     return None
 
 
+def resolve_laylark_native_root(pdk_dir: Path | None) -> Path | None:
+    """Resolve @native Laylark root: pdk.json capabilities.layout.native_root -> backend/laylark/native."""
+    if not pdk_dir or not pdk_dir.is_dir():
+        return None
+    pdk_json = pdk_dir / "pdk.json"
+    if pdk_json.is_file():
+        try:
+            meta = json.loads(pdk_json.read_text(encoding="utf-8"))
+            rel = ((meta.get("capabilities") or {}).get("layout") or {}).get("native_root")
+            if isinstance(rel, str) and rel.strip():
+                cand = Path(rel.strip()).expanduser()
+                if not cand.is_absolute():
+                    cand = (pdk_dir / cand).resolve()
+                if cand.is_dir():
+                    return cand.resolve()
+        except (json.JSONDecodeError, OSError):
+            pass
+    default_native = pdk_dir / "backend" / "laylark" / "native"
+    return default_native.resolve() if default_native.is_dir() else None
+
+
 def _needs_lang_switch(
-    args: argparse.Namespace, lib_dir: Path, sim_cfg: dict[str, Any]
+    args: argparse.Namespace, root: Path, lib_dir: Path, sim_cfg: dict[str, Any]
 ) -> bool:
     """Detect whether toa tpl assemble should pass --lang-switch for Spectre or mixed-dialect runs."""
     if getattr(args, "lang_switch", False):
@@ -208,7 +325,8 @@ def _needs_lang_switch(
     if dialect == "spectre" or "spectre" in job_type or "spectre" in cmd_name:
         return True
 
-    tpl_yaml = lib_dir / str(args.tpl) / "tpl.yaml"
+    tpl_dir = _resolve_toa_object_dir(root, lib_dir, str(args.tpl))
+    tpl_yaml = (tpl_dir / "tpl.yaml") if tpl_dir else (lib_dir / str(args.tpl) / "tpl.yaml")
     if not tpl_yaml.is_file():
         return False
     try:
@@ -229,9 +347,10 @@ def _needs_lang_switch(
         dut_name = cfg_val.get("dut")
         tbn_exts: set[str] = set()
         dut_exts: set[str] = set()
-        if isinstance(tbn_name, str) and (lib_dir / tbn_name / "tbn.yaml").is_file():
+        tbn_dir = _resolve_toa_object_dir(root, lib_dir, tbn_name) if isinstance(tbn_name, str) else None
+        if tbn_dir and (tbn_dir / "tbn.yaml").is_file():
             try:
-                tbn_data = parse_simple_yaml((lib_dir / tbn_name / "tbn.yaml").read_text(encoding="utf-8"))
+                tbn_data = parse_simple_yaml((tbn_dir / "tbn.yaml").read_text(encoding="utf-8"))
                 for sim in tbn_data.get("simulators") or []:
                     if isinstance(sim, dict) and "spectre" in str(sim.get("name") or "").lower():
                         return True
@@ -244,9 +363,10 @@ def _needs_lang_switch(
                         tbn_exts.add(ext)
             except Exception:
                 pass
-        if isinstance(dut_name, str) and (lib_dir / dut_name / "ckt.yaml").is_file():
+        dut_dir = _resolve_toa_object_dir(root, lib_dir, dut_name) if isinstance(dut_name, str) else None
+        if dut_dir and (dut_dir / "ckt.yaml").is_file():
             try:
-                ckt_data = parse_simple_yaml((lib_dir / dut_name / "ckt.yaml").read_text(encoding="utf-8"))
+                ckt_data = parse_simple_yaml((dut_dir / "ckt.yaml").read_text(encoding="utf-8"))
                 netlists = (ckt_data.get("files") or {}).get("netlist") or []
                 for nf in netlists:
                     ext = Path(str(nf)).suffix.lower()
@@ -351,11 +471,24 @@ def _load_device_map(map_path: Path) -> dict[str, dict[str, Any]]:
                 "append_params": {},
             }
         elif isinstance(spec, dict):
-            lvs_dev = str(spec.get("lvs_device") or spec.get("to") or spec.get("device") or "").strip()
+            lvs_dev = str(
+                spec.get("lvs_device")
+                or spec.get("lvs_subckt")
+                or spec.get("target")
+                or spec.get("to")
+                or spec.get("device")
+                or ""
+            ).strip()
             if not lvs_dev:
                 raise ValueError(f"device_map entry '{mk}' missing 'lvs_device'")
+            is_subckt_target = (
+                bool(spec.get("subckt"))
+                or str(spec.get("kind") or spec.get("call_type") or "").strip().lower() in ("subckt", "macro", "x")
+            )
+            raw_prefix = str(spec.get("prefix") or spec.get("lvs_prefix") or "").strip()
+            eff_prefix = raw_prefix or ("X" if is_subckt_target else "M")
             norm = {
-                "prefix": str(spec.get("prefix") or "M").strip(),
+                "prefix": eff_prefix,
                 "lvs_device": lvs_dev,
                 "terminals": spec.get("terminals"),
                 "drop_params": {str(k).strip().lstrip("$").lower() for k in (spec.get("drop_params") or [])},
@@ -375,9 +508,13 @@ def _load_device_map(map_path: Path) -> dict[str, dict[str, Any]]:
 
 
 def _apply_lvs_device_map(
-    netlist_path: Path, map_path: Path, out_path: Path
+    netlist_path: Path,
+    map_path: Path,
+    out_path: Path,
+    *,
+    lvs_format: str = "spice",
 ) -> dict[str, Any]:
-    """Translate subcircuit macro calls (X... <model>) into LVS primitives without mutating source."""
+    """Translate subcircuit macro calls (X... <model>) into LVS targets (M/R/D/C or X) without mutating source."""
     mappings = _load_device_map(map_path)
     raw_lines = netlist_path.read_text(encoding="utf-8", errors="replace").splitlines()
 
@@ -390,17 +527,41 @@ def _apply_lvs_device_map(
         else:
             logical_lines.append(line)
 
-    # Track existing instance names per subckt scope to avoid naming collisions on rewrite
+    # Protect user-defined .subckt blocks in the same netlist from accidental macro rewrites
+    defined_subckts: set[str] = set()
+    for line in logical_lines:
+        toks = line.strip().split()
+        if len(toks) >= 2 and toks[0].lower() == ".subckt":
+            defined_subckts.add(toks[1].lower())
+
+    # Pre-collect existing instance names per subckt scope to avoid collisions on rename
+    scope_existing_names: list[set[str]] = [set()]
+    cur_scope = 0
+    for line in logical_lines:
+        stripped = line.strip()
+        low = stripped.lower()
+        if low.startswith(".subckt") or low.startswith(".ends"):
+            cur_scope += 1
+            scope_existing_names.append(set())
+            continue
+        if not stripped or stripped.startswith("*") or stripped.startswith("."):
+            continue
+        toks = stripped.split()
+        if toks:
+            scope_existing_names[cur_scope].add(toks[0].lower())
+
     out_lines: list[str] = []
     rewritten_total = 0
     by_model: dict[str, int] = {}
-    used_names: set[str] = set()
+    scope_idx = 0
+    used_names: set[str] = set(scope_existing_names[0])
 
     for line in logical_lines:
         stripped = line.strip()
         low = stripped.lower()
         if low.startswith(".subckt") or low.startswith(".ends"):
-            used_names = set()
+            scope_idx += 1
+            used_names = set(scope_existing_names[scope_idx])
             out_lines.append(line)
             continue
         if not stripped or stripped.startswith("*") or stripped.startswith("."):
@@ -419,7 +580,8 @@ def _apply_lvs_device_map(
         pins: list[str] = []
         model_name: str | None = None
         param_tokens: list[str] = []
-        if "/" in rest:
+        had_slash = "/" in rest
+        if had_slash:
             slash_idx = rest.index("/")
             pins = rest[:slash_idx]
             after_slash = rest[slash_idx + 1 :]
@@ -437,7 +599,11 @@ def _apply_lvs_device_map(
                 pins = non_param[:-1]
                 model_name = non_param[-1]
 
-        spec = mappings.get(model_name.lower()) if model_name else None
+        spec = (
+            mappings.get(model_name.lower())
+            if model_name and model_name.lower() not in defined_subckts
+            else None
+        )
         if not spec:
             used_names.add(inst.lower())
             out_lines.append(line)
@@ -451,11 +617,23 @@ def _apply_lvs_device_map(
 
         prefix = spec["prefix"]
         tail = inst[1:]
-        if tail.lower().startswith(prefix.lower()) and len(tail) > len(prefix):
-            preferred = prefix + tail[len(prefix) :]
+        if prefix.upper() == "X":
+            # X -> X subcircuit macro mapping: preserve existing X instance name verbatim
+            new_inst = inst
         else:
-            preferred = prefix + tail
-        new_inst = preferred if preferred.lower() not in used_names else f"{prefix}{tail}"
+            if tail.lower().startswith(prefix.lower()) and len(tail) > len(prefix):
+                preferred = prefix + tail[len(prefix) :]
+            else:
+                preferred = prefix + tail
+            if preferred.lower() not in used_names:
+                new_inst = preferred
+            elif f"{prefix}{tail}".lower() not in used_names:
+                new_inst = f"{prefix}{tail}"
+            else:
+                suffix = 1
+                while f"{preferred}_{suffix}".lower() in used_names:
+                    suffix += 1
+                new_inst = f"{preferred}_{suffix}"
         used_names.add(new_inst.lower())
 
         new_params: list[str] = []
@@ -476,7 +654,10 @@ def _apply_lvs_device_map(
         for ak, av in spec["append_params"].items():
             new_params.append(f"{ak}={av}")
 
-        rebuilt = " ".join([new_inst, *pins, spec["lvs_device"], *new_params])
+        if prefix.upper() == "X" and (had_slash or lvs_format.lower() == "cdl"):
+            rebuilt = " ".join([new_inst, *pins, "/", spec["lvs_device"], *new_params])
+        else:
+            rebuilt = " ".join([new_inst, *pins, spec["lvs_device"], *new_params])
         out_lines.append(rebuilt)
         rewritten_total += 1
         assert model_name is not None
@@ -513,6 +694,273 @@ def _safe_extract_tar_gz(archive: Path, dest_dir: Path) -> list[str]:
     return extracted
 
 
+def _stage_seancer_sim_bundle(
+    sim_dir: Path, run_spec: dict[str, Any], bundle_dir: Path
+) -> dict[str, Any]:
+    """Stage a path-free relative bundle for remote `seancer run sim.spectre@1`.
+
+    Copies all non-model files from `toa-run.json` into `bundle_dir/src/<object>/<file>`,
+    comments out local PDK model include/.lib lines (injected server-side via `--set pdk`
+    and `--set corner`), and rewrites design/testbench include paths to relative POSIX paths.
+    """
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    top_rel = str(run_spec.get("top") or "input.scs").replace("\\", "/")
+    top_src = (sim_dir / top_rel).resolve()
+
+    def _norm_key(p_str: str) -> str:
+        norm = p_str.replace("\\", "/")
+        return norm.lower() if os.name == "nt" else norm
+
+    # Collect local PDK model paths and filenames that must be stripped for server-side injection
+    model_paths: set[str] = set()
+    model_names: set[str] = set()
+    for m_entry in (run_spec.get("conditions") or {}).get("models") or []:
+        if not isinstance(m_entry, dict):
+            continue
+        if m_entry.get("file"):
+            model_names.add(str(m_entry["file"]).strip().lower())
+        if m_entry.get("path"):
+            mp = str(m_entry["path"]).strip()
+            model_paths.add(_norm_key(mp))
+            try:
+                model_paths.add(_norm_key(str(Path(mp).resolve())))
+            except OSError:
+                pass
+
+    # Stage all non-model assembled files into relative paths inside bundle_dir
+    staged_map: dict[str, str] = {}
+    staged_rel_files: list[str] = []
+    for f_entry in run_spec.get("files") or []:
+        if not isinstance(f_entry, dict) or not f_entry.get("path"):
+            continue
+        rel_posix = str(f_entry["path"]).replace("\\", "/").lstrip("/")
+        src_file = (sim_dir / rel_posix).resolve()
+        if not src_file.is_file():
+            continue
+        dst_file = bundle_dir / rel_posix
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_file, dst_file)
+        staged_rel_files.append(rel_posix)
+        staged_map[_norm_key(str(src_file))] = rel_posix
+        staged_map[_norm_key(src_file.as_posix())] = rel_posix
+        staged_map[_norm_key(rel_posix)] = rel_posix
+
+    inc_re = re.compile(
+        r'^(\s*(?:ahdl_include|include|\.(?:include|inc|lib))\s+)(["\']?)([^"\'\s]+)\2(.*)$',
+        re.IGNORECASE,
+    )
+    commented_models: list[str] = []
+    rewritten_includes: list[dict[str, str]] = []
+    extra_counter = 0
+
+    def _is_model_target(target_raw: str) -> bool:
+        norm = _norm_key(target_raw)
+        if norm in model_paths:
+            return True
+        try:
+            if _norm_key(str(Path(target_raw).resolve())) in model_paths:
+                return True
+        except OSError:
+            pass
+        bname = Path(target_raw.replace("\\", "/")).name.lower()
+        if bname in model_names:
+            return True
+        if "/frontend/models/" in norm:
+            return True
+        return False
+
+    def _rewrite_file(src_path: Path, dst_path: Path) -> None:
+        nonlocal extra_counter
+        is_spice = dst_path.suffix.lower() in {".sp", ".spi", ".cir", ".cdl"}
+        comment_pfx = "*" if is_spice else "//"
+        out_lines: list[str] = []
+        for line in src_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = inc_re.match(line)
+            if not m:
+                out_lines.append(line)
+                continue
+            head, quote, target_raw, tail = m.groups()
+            q = quote or '"'
+            if _is_model_target(target_raw):
+                commented_models.append(target_raw)
+                model_basename = Path(target_raw.replace("\\", "/")).name
+                out_lines.append(
+                    f"{comment_pfx} [seancer-bundle] server-side PDK model omitted: {model_basename}{tail}"
+                )
+                continue
+
+            mapped_rel: str | None = None
+            t_norm = _norm_key(target_raw)
+            if t_norm in staged_map:
+                mapped_rel = staged_map[t_norm]
+            else:
+                try:
+                    cand_p = Path(target_raw)
+                    if not cand_p.is_absolute():
+                        cand_p = (src_path.parent / cand_p).resolve()
+                    else:
+                        cand_p = cand_p.resolve()
+                    cand_key = _norm_key(str(cand_p))
+                    if cand_key in staged_map:
+                        mapped_rel = staged_map[cand_key]
+                    elif cand_p.is_file():
+                        extra_counter += 1
+                        extra_rel = f"extra/{extra_counter}_{cand_p.name}"
+                        extra_dst = bundle_dir / extra_rel
+                        extra_dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(cand_p, extra_dst)
+                        staged_map[cand_key] = extra_rel
+                        staged_rel_files.append(extra_rel)
+                        mapped_rel = extra_rel
+                except OSError:
+                    mapped_rel = None
+
+            if mapped_rel is not None:
+                rel_from_dst = os.path.relpath(bundle_dir / mapped_rel, dst_path.parent).replace("\\", "/")
+                rewritten_includes.append({"from": target_raw, "to": rel_from_dst})
+                out_lines.append(f"{head}{q}{rel_from_dst}{q}{tail}")
+            else:
+                out_lines.append(line)
+
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        dst_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8", newline="\n")
+
+    # Rewrite staged files (for nested absolute includes) and top entry netlist
+    for rel_posix in list(staged_rel_files):
+        _rewrite_file(sim_dir / rel_posix if (sim_dir / rel_posix).is_file() else bundle_dir / rel_posix, bundle_dir / rel_posix)
+    if top_src.is_file():
+        _rewrite_file(top_src, bundle_dir / top_rel)
+
+    return {
+        "bundle_dir": str(bundle_dir),
+        "entry": top_rel,
+        "staged_files": staged_rel_files,
+        "commented_model_includes": commented_models,
+        "rewritten_includes": rewritten_includes,
+    }
+
+
+def _resolve_calibre_pex_extract(
+    pdk_dir: Path | None, pex_cfg: dict[str, Any], cli_extract: str | None
+) -> str | None:
+    """Resolve Calibre PEX extract mode: CLI --extract > execution.pex.extract > calibre.json default_extract."""
+    for raw in (cli_extract, pex_cfg.get("extract")):
+        val = str(raw or "").strip().lower()
+        if val:
+            return val
+    if not pdk_dir or not pdk_dir.is_dir():
+        return None
+
+    candidates: list[Path] = [
+        pdk_dir / "verification" / "calibre.json",
+        pdk_dir / "verification" / "pex" / "calibre.json",
+        pdk_dir / "calibre.json",
+    ]
+    pdk_json = pdk_dir / "pdk.json"
+    if pdk_json.is_file():
+        try:
+            meta = json.loads(pdk_json.read_text(encoding="utf-8"))
+            pex_entries = ((meta.get("capabilities") or {}).get("pex") or {}).get("entries") or []
+            for ent in pex_entries:
+                if isinstance(ent, str) and ent.lower().endswith("calibre.json"):
+                    candidates.insert(0, pdk_dir / ent)
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    for cal_path in candidates:
+        if not cal_path.is_file():
+            continue
+        try:
+            cal_data = json.loads(cal_path.read_text(encoding="utf-8"))
+            val = str(((cal_data.get("jobs") or {}).get("pex") or {}).get("default_extract") or "").strip().lower()
+            if val:
+                return val
+        except (json.JSONDecodeError, OSError):
+            continue
+    return None
+
+
+def _preflight_seancer_usage(
+    seancer_bin: str,
+    cfg: dict[str, Any],
+    min_budget_cpu_min: float | None,
+    cwd: Path,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run lightweight `seancer --json usage` pre-flight check before live submission.
+
+    Degrades gracefully if an older Seancer client does not support `usage`.
+    Blocks submission when `can_submit: false`, `in_debt: true`, or balance < min_budget_cpu_min.
+    """
+    cmd = [seancer_bin, "--json", "usage"]
+    server = str(cfg.get("server") or "").strip()
+    if server:
+        cmd.extend(["--server", server])
+    res = run_cmd(cmd, cwd=cwd, dry_run=False)
+    step: dict[str, Any] = {"step": "seancer_usage_preflight", "returncode": res["returncode"], "cmd": cmd}
+    payload = _parse_json_maybe(res["stdout"])
+    if res["returncode"] == 2 or not isinstance(payload, dict):
+        info = {
+            "checked": False,
+            "degraded": True,
+            "blocked": False,
+            "note": "seancer usage unsupported or returned non-JSON; proceeding with submit.",
+        }
+        return info, step
+
+    # Collect quota/budget records from top-level, nested quota/billing/budget, or servers[]
+    records: list[dict[str, Any]] = []
+    if any(k in payload for k in ("can_submit", "in_debt", "balance", "cap")):
+        records.append(payload)
+    for nest_key in ("quota", "billing", "budget"):
+        if isinstance(payload.get(nest_key), dict):
+            records.append(payload[nest_key])
+    for srv in payload.get("servers") or []:
+        if not isinstance(srv, dict):
+            continue
+        if server and str(srv.get("name") or srv.get("server") or "").strip() not in ("", server):
+            continue
+        if any(k in srv for k in ("can_submit", "in_debt", "balance", "cap")):
+            records.append(srv)
+        for nest_key in ("quota", "billing", "budget"):
+            if isinstance(srv.get(nest_key), dict):
+                records.append(srv[nest_key])
+
+    blocked_reason: str | None = None
+    warnings_list: list[str] = []
+    min_seen_balance: float | None = None
+    for rec in records:
+        if rec.get("can_submit") is False:
+            blocked_reason = "Seancer gateway reports can_submit=false (quota exhausted or blocked)."
+            break
+        if rec.get("in_debt") is True:
+            blocked_reason = "Seancer gateway reports in_debt=true."
+            break
+        bal = rec.get("balance")
+        cap = rec.get("cap")
+        if isinstance(bal, (int, float)):
+            f_bal = float(bal)
+            if min_seen_balance is None or f_bal < min_seen_balance:
+                min_seen_balance = f_bal
+            if min_budget_cpu_min is not None and f_bal < min_budget_cpu_min:
+                blocked_reason = (
+                    f"Seancer compute balance ({f_bal}) is below --min-budget-cpu-min ({min_budget_cpu_min})."
+                )
+                break
+            if isinstance(cap, (int, float)) and float(cap) > 0 and (f_bal / float(cap)) < 0.10:
+                warnings_list.append(f"Low Seancer compute balance: {f_bal}/{cap} ({rec.get('unit') or 'cpu-min'}).")
+
+    info = {
+        "checked": True,
+        "degraded": False,
+        "blocked": blocked_reason is not None,
+        "balance": min_seen_balance,
+        "warnings": warnings_list,
+    }
+    if blocked_reason:
+        info["reason"] = blocked_reason
+    return info, step
+
+
 def _submit_seancer_job(
     *,
     seancer_bin: str,
@@ -527,8 +975,29 @@ def _submit_seancer_job(
     cwd: Path,
     dry_run: bool,
     step_prefix: str,
+    min_budget_cpu_min: float | None = None,
+    skip_usage_check: bool = False,
 ) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
     """Submit a live seancer job (opt-in --submit) and classify into the 5-state contract."""
+    sub_steps: list[dict[str, Any]] = []
+    usage_info: dict[str, Any] | None = None
+    if not dry_run and not skip_usage_check:
+        usage_info, u_step = _preflight_seancer_usage(seancer_bin, cfg, min_budget_cpu_min, cwd)
+        sub_steps.append(u_step)
+        if usage_info.get("blocked"):
+            return (
+                "failed",
+                {
+                    "status": "failed",
+                    "ok": False,
+                    "backend": "seancer",
+                    "job_kind": job_kind,
+                    "usage": usage_info,
+                    "error": usage_info.get("reason") or "Blocked by Seancer quota pre-flight.",
+                },
+                sub_steps,
+            )
+
     cmd = [seancer_bin, "--json", "run", job_kind]
     mode = str(cfg.get("mode") or "").strip()
     if mode:
@@ -549,9 +1018,7 @@ def _submit_seancer_job(
         cmd.append(str(flag))
 
     res = run_cmd(cmd, cwd=cwd, dry_run=dry_run)
-    sub_steps: list[dict[str, Any]] = [
-        {"step": f"{step_prefix}_seancer_run", "returncode": res["returncode"], "cmd": cmd}
-    ]
+    sub_steps.append({"step": f"{step_prefix}_seancer_run", "returncode": res["returncode"], "cmd": cmd})
     if dry_run:
         return (
             "dry_run",
@@ -679,25 +1146,27 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
     lib_dir = (root / (args.lib or (project.get("paths") or {}).get("toa_lib") or "toa-lib")).resolve()
     pdk_dir = resolve_pdk_dir(root, project, args.pdk_path, prefix)
     run_dir = make_run_dir(root, project, "sim", args.run_id)
-    ws_path = write_workspace_list(run_dir, pdk_dir)
+    ws_path = write_workspace_list(run_dir, pdk_dir, root=root)
     sim_dir = run_dir / "assemble"
+    tpl_dir = _resolve_toa_object_dir(root, lib_dir, args.tpl)
+    tpl_target = str(tpl_dir) if tpl_dir is not None else args.tpl
 
     assemble_cmd = [
         toa_bin,
         "-C",
-        str(lib_dir),
+        str(root if (root / "library.source.jsonl").is_file() else lib_dir),
         "-w",
         str(ws_path),
         "--offline",
         "tpl",
         "assemble",
-        args.tpl,
+        tpl_target,
         "-o",
         str(sim_dir),
         "--json",
     ]
     sim_cfg = (project.get("execution") or {}).get("simulator") or {}
-    use_lang_switch = _needs_lang_switch(args, lib_dir, sim_cfg)
+    use_lang_switch = _needs_lang_switch(args, root, lib_dir, sim_cfg)
     if args.test:
         assemble_cmd.extend(["-t", args.test])
     if args.official:
@@ -780,25 +1249,44 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
             raise RuntimeError("seancer binary not found on PATH or --prefix / PLAIN_ANALOG_HOME.")
         job_kind = str(sim_cfg.get("job_type") or "sim.spectre@1")
         remote_pdk = str(sim_cfg.get("pdk") or (project.get("pdk") or {}).get("id") or "").strip()
+        bundle_dir = run_dir / "seancer_bundle"
+        bundle_info = _stage_seancer_sim_bundle(sim_dir, run_spec, bundle_dir)
+        steps.append(
+            {
+                "step": "stage_seancer_bundle",
+                "returncode": 0,
+                "bundle_dir": str(bundle_dir),
+                "staged_files": len(bundle_info["staged_files"]),
+                "commented_model_includes": len(bundle_info["commented_model_includes"]),
+            }
+        )
         sets: list[tuple[str, str]] = []
-        if top_netlist:
-            sets.append(("entry", str(top_netlist)))
+        if bundle_info.get("entry"):
+            sets.append(("entry", str(bundle_info["entry"])))
         if remote_pdk:
             sets.append(("pdk", remote_pdk))
         extra_params = sim_cfg.get("params") if isinstance(sim_cfg.get("params"), dict) else {}
+        corner_map = (project.get("pdk") or {}).get("corner_map")
         cond = run_spec.get("conditions") or {}
         models = cond.get("models") or []
         if models and isinstance(models[0], dict) and models[0].get("section") and "corner" not in extra_params:
-            sets.append(("corner", str(models[0]["section"])))
+            sets.append(("corner", _normalize_seancer_corner(str(models[0]["section"]), corner_map)))
         opts = cond.get("options") or {}
         if "temp" in opts and "temp" not in extra_params:
             sets.append(("temp", str(opts["temp"])))
+        if "spectre" in job_kind.lower():
+            if "format" not in extra_params:
+                sim_fmt = str(sim_cfg.get("format") or sim_info.get("format") or "psfascii").strip()
+                sets.append(("format", sim_fmt))
+            if "engine" not in extra_params:
+                sim_eng = str(sim_cfg.get("engine") or "aps").strip()
+                sets.append(("engine", sim_eng))
         for k, v in extra_params.items():
             sets.append((str(k), str(v)))
         s_status, s_info, s_steps = _submit_seancer_job(
             seancer_bin=seancer_bin,
             job_kind=job_kind,
-            inputs=[("netlist", str(sim_dir))],
+            inputs=[("netlist", str(bundle_dir))],
             sets=sets,
             run_id=run_dir.name,
             cfg=sim_cfg,
@@ -808,7 +1296,10 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
             cwd=run_dir,
             dry_run=False,
             step_prefix="sim",
+            min_budget_cpu_min=args.min_budget_cpu_min,
+            skip_usage_check=bool(args.skip_usage_check),
         )
+        s_info["bundle"] = bundle_info
         steps.extend(s_steps)
         summary["remote"] = s_info
         summary["status"] = s_status
@@ -856,6 +1347,14 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
                 metrics_file = out_dir / "metrics.json"
                 if metrics_file.is_file():
                     summary["metrics"] = json.loads(metrics_file.read_text(encoding="utf-8"))
+                if getattr(args, "cleanup_raw", False):
+                    removed_archives: list[str] = []
+                    for arch in sorted(results_dir.glob("*.tar.gz")):
+                        if arch.is_file():
+                            arch.unlink()
+                            removed_archives.append(arch.name)
+                    if removed_archives:
+                        summary["cleaned_raw_archives"] = removed_archives
 
     (run_dir / "evidence-summary.json").write_text(
         json.dumps(summary, indent=2) + "\n", encoding="utf-8", newline="\n"
@@ -874,21 +1373,23 @@ def cmd_layout(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
     lib_dir = (root / (args.lib or (project.get("paths") or {}).get("toa_lib") or "toa-lib")).resolve()
     pdk_dir = resolve_pdk_dir(root, project, args.pdk_path, prefix)
     run_dir = make_run_dir(root, project, "layout", args.run_id)
-    ws_path = write_workspace_list(run_dir, pdk_dir)
+    ws_path = write_workspace_list(run_dir, pdk_dir, root=root)
     asm_dir = run_dir / "assemble"
     # Keep Laylark --out-dir strictly disjoint from assemble/ and eval-config.json
     build_dir = run_dir / "out"
+    lay_dir = _resolve_toa_object_dir(root, lib_dir, args.lay)
+    lay_target = str(lay_dir) if lay_dir is not None else args.lay
 
     asm_cmd = [
         toa_bin,
         "-C",
-        str(lib_dir),
+        str(root if (root / "library.source.jsonl").is_file() else lib_dir),
         "-w",
         str(ws_path),
         "--offline",
         "lay",
         "assemble",
-        args.lay,
+        lay_target,
         "--entry",
         args.entry,
         "-o",
@@ -896,19 +1397,28 @@ def cmd_layout(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
         "--json",
     ]
     if args.ckt:
-        asm_cmd.extend(["--netlist", f"sch={args.ckt}"])
+        ckt_dir = _resolve_toa_object_dir(root, lib_dir, args.ckt)
+        asm_cmd.extend(["--netlist", f"sch={ckt_dir if ckt_dir is not None else args.ckt}"])
 
     mounts = list(args.mount or [])
-    lay_yaml = lib_dir / args.lay / "lay.yaml"
+    lay_yaml = (lay_dir / "lay.yaml") if lay_dir else (lib_dir / args.lay / "lay.yaml")
+    lay_yaml_text = lay_yaml.read_text(encoding="utf-8") if lay_yaml.is_file() else ""
     if (
         pdk_dir
         and not any(m.startswith("pdk=") for m in mounts)
-        and lay_yaml.is_file()
-        and re.search(r"\bpdk\s*:\s*external\b", lay_yaml.read_text(encoding="utf-8"))
+        and re.search(r"\bpdk\s*:\s*external\b", lay_yaml_text)
     ):
         pdk_lyk = resolve_laylark_pdk_root(pdk_dir)
         if pdk_lyk is not None:
             mounts.append(f"pdk={pdk_lyk}")
+    if (
+        pdk_dir
+        and not any(m.startswith("native=") for m in mounts)
+        and re.search(r"\bnative\s*:\s*external\b", lay_yaml_text)
+    ):
+        native_lyk = resolve_laylark_native_root(pdk_dir)
+        if native_lyk is not None:
+            mounts.append(f"native={native_lyk}")
     for m in mounts:
         asm_cmd.extend(["--mount", m])
     if args.dry_run:
@@ -1428,6 +1938,8 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 cwd=run_dir,
                 dry_run=args.dry_run,
                 step_prefix="drc",
+                min_budget_cpu_min=args.min_budget_cpu_min,
+                skip_usage_check=bool(args.skip_usage_check),
             )
             steps.extend(s_steps)
             check_statuses.append(s_status)
@@ -1465,15 +1977,17 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 raise RuntimeError("toa binary required to assemble --ckt for LVS/PEX.")
             lib_dir = (root / (args.lib or (project.get("paths") or {}).get("toa_lib") or "toa-lib")).resolve()
             ckt_out = run_dir / "lvs-ckt"
+            ckt_dir = _resolve_toa_object_dir(root, lib_dir, args.ckt)
+            ckt_target = str(ckt_dir) if ckt_dir is not None else args.ckt
             asm_cmd = [
                 toa_bin,
                 "-C",
-                str(lib_dir),
+                str(root if (root / "library.source.jsonl").is_file() else lib_dir),
                 "--offline",
                 "--no-workspace",
                 "ckt",
                 "assemble",
-                args.ckt,
+                ckt_target,
                 "--relative",
                 "--format",
                 lvs_format,
@@ -1506,7 +2020,9 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
 
         if not failed and device_map_path and netlist_path and not args.dry_run:
             mapped_out = run_dir / "lvs-ckt" / f"lvs_mapped.{lvs_ext}"
-            device_map_info = _apply_lvs_device_map(netlist_path, device_map_path, mapped_out)
+            device_map_info = _apply_lvs_device_map(
+                netlist_path, device_map_path, mapped_out, lvs_format=lvs_format
+            )
             netlist_path = mapped_out
             steps.append(
                 {
@@ -1665,6 +2181,8 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                     cwd=run_dir,
                     dry_run=args.dry_run,
                     step_prefix="lvs",
+                    min_budget_cpu_min=args.min_budget_cpu_min,
+                    skip_usage_check=bool(args.skip_usage_check),
                 )
                 if isinstance(lvs_result, dict):
                     lvs_result["lvs_format"] = lvs_format
@@ -1747,14 +2265,18 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 raise RuntimeError("Remote seancer PEX requires --ckt or --schematic.")
             job_kind = str(pex_cfg.get("job_type") or "layout.calibre-pex@1")
             remote_pdk = str(pex_cfg.get("pdk") or (project.get("pdk") or {}).get("id") or "").strip()
+            pex_extract = _resolve_calibre_pex_extract(pdk_dir, pex_cfg, args.extract)
+            extra_pex_params = pex_cfg.get("params") if isinstance(pex_cfg.get("params"), dict) else {}
             sets = []
             if remote_pdk:
                 sets.append(("pdk", remote_pdk))
             if pex_cfg.get("rule"):
                 sets.append(("rule", str(pex_cfg["rule"])))
+            if pex_extract and "extract" not in extra_pex_params:
+                sets.append(("extract", pex_extract))
             if args.top:
                 sets.append(("top", args.top))
-            for k, v in (pex_cfg.get("params") or {}).items():
+            for k, v in extra_pex_params.items():
                 sets.append((str(k), str(v)))
             pex_submit_cfg = dict(pex_cfg)
             pex_submit_cfg.setdefault("mode", "batch")
@@ -1774,12 +2296,15 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 cwd=run_dir,
                 dry_run=args.dry_run,
                 step_prefix="pex",
+                min_budget_cpu_min=args.min_budget_cpu_min,
+                skip_usage_check=bool(args.skip_usage_check),
             )
             steps.extend(s_steps)
             check_statuses.append(s_status)
             if s_status == "failed":
                 failed = True
         else:
+            pex_extract = _resolve_calibre_pex_extract(pdk_dir, pex_cfg, args.extract)
             handoff = run_dir / f"{backend}-pex-handoff.json"
             if not args.dry_run:
                 handoff.write_text(
@@ -1792,6 +2317,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                             "top": args.top,
                             "subckt": subckt_name,
                             "mode": pex_mode,
+                            "extract": pex_extract,
                             "out": str(pex_out),
                         },
                         indent=2,
@@ -1803,6 +2329,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 "status": "dry_run" if args.dry_run else "handoff",
                 "ok": False,
                 "backend": backend,
+                "extract": pex_extract,
                 "handoff": str(handoff),
             }
             steps.append({"step": f"pex_{backend}_handoff", "returncode": 0, "handoff": str(handoff)})
@@ -1852,7 +2379,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--prefix", default=None, help="PlainAnalog toolchain prefix (contains bin/ and pdks/).")
     parser.add_argument("--toa", default=None, help="Explicit path to toa binary.")
     parser.add_argument("--laylark", default=None, help="Explicit path to laylark binary.")
-    parser.add_argument("--pdk-path", default=None, help="Override PDK pack directory.")
+    parser.add_argument(
+        "--pdk",
+        "--pdk-path",
+        dest="pdk_path",
+        default=None,
+        help="Override PDK pack directory (highest priority over private/project PDK resolution).",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     sub = parser.add_subparsers(dest="subcmd", required=True)
@@ -1883,6 +2416,22 @@ def main(argv: list[str] | None = None) -> int:
         choices=("none", "auto", "all"),
         default="auto",
         help="Result fetch policy for `seancer result --fetch` after terminal success (default: auto).",
+    )
+    p_sim.add_argument(
+        "--min-budget-cpu-min",
+        type=float,
+        default=None,
+        help="Minimum Seancer compute balance (cpu-min) required before --submit.",
+    )
+    p_sim.add_argument(
+        "--skip-usage-check",
+        action="store_true",
+        help="Skip pre-flight `seancer usage` quota check before --submit.",
+    )
+    p_sim.add_argument(
+        "--cleanup-raw",
+        action="store_true",
+        help="Remove downloaded *.tar.gz raw waveform archives after analyze.py succeeds.",
     )
     p_sim.add_argument(
         "--allow-analyze",
@@ -1955,6 +2504,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional explicit path to plain-analog-pex-stack/1 JSON file for pa-verify pex.",
     )
     p_ver.add_argument(
+        "--extract",
+        choices=("rcc", "rc", "c", "r"),
+        default=None,
+        help="Extraction mode for remote Calibre PEX (rcc|rc|c|r); overrides execution.pex.extract and calibre.json.",
+    )
+    p_ver.add_argument(
         "--submit",
         action="store_true",
         help="Opt-in live remote submission when backend is seancer (default emits safe handoff JSON and exits 2).",
@@ -1969,6 +2524,17 @@ def main(argv: list[str] | None = None) -> int:
         choices=("none", "auto", "all"),
         default="auto",
         help="Result fetch policy for `seancer result --fetch` after terminal success (default: auto).",
+    )
+    p_ver.add_argument(
+        "--min-budget-cpu-min",
+        type=float,
+        default=None,
+        help="Minimum Seancer compute balance (cpu-min) required before --submit.",
+    )
+    p_ver.add_argument(
+        "--skip-usage-check",
+        action="store_true",
+        help="Skip pre-flight `seancer usage` quota check before --submit.",
     )
     p_ver.add_argument("--run-id", default=None, help="Unique run ID under runs/.")
     p_ver.add_argument("--dry-run", action="store_true", help="Preview commands without running engines.")
