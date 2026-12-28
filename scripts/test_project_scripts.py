@@ -320,6 +320,18 @@ class TestCheckProject(unittest.TestCase):
                             p_pref.resolve(),
                         )
 
+    def test_linked_git_worktree_pointer_file_skipped_in_leak_scan(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-wtgit-") as td:
+            root = Path(td)
+            _make_minimal_repo(root)
+            # Linked git worktrees store a regular '.git' pointer file containing host paths
+            win_prefix = "C:/" + "Users/"
+            _write_lf(root / ".git", f"gitdir: {win_prefix}dev/repo/.git/worktrees/wt1\n")
+
+            res = check_project.check_repo(root, "__none__", "__none__", "__none__")
+            self.assertTrue(res["ok"], res["errors"])
+            self.assertEqual(res["checks"]["leak_scan"]["findings"], 0)
+
 
 class TestRunFlow(unittest.TestCase):
     def test_external_workspace_source_jsonl_spec51(self) -> None:
@@ -1011,6 +1023,538 @@ class TestRunFlow(unittest.TestCase):
                 self.assertIn("corner=tt", sim_run_cmds[-1])
                 self.assertIn("format=psfascii", sim_run_cmds[-1])
                 self.assertIn("engine=aps", sim_run_cmds[-1])
+
+    def test_seancer_pex_mode_batch_vs_pa_verify_mode(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-pexmode-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            root.mkdir()
+            gds = tmp / "top.gds"
+            gds.write_bytes(b"GDS")
+            sch = tmp / "top.cdl"
+            _write_lf(sch, ".SUBCKT top a b\n.ENDS\n")
+
+            cmd_log = tmp / "seancer_pex_cmds.jsonl"
+            mock_seancer_py = tmp / "mock_seancer_pex.py"
+            _write_lf(
+                mock_seancer_py,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "args = sys.argv[1:]",
+                        f"with open({str(cmd_log)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps(args) + '\\n')",
+                        "print(json.dumps({'ok': True, 'handle': 'h-pex', 'state': 'succeeded', 'verdict': 'pass'}))",
+                    ]
+                )
+                + "\n",
+            )
+            seancer_shim = _make_shim(tmp / "bin", "seancer", mock_seancer_py)
+
+            # 1. Seancer PEX with mode: batch and extract: rcc (handoff + live submit + --pex-mode rc override)
+            _write_lf(
+                root / "project.yaml",
+                "\n".join(
+                    [
+                        "schema: plain-analog-project/1",
+                        "name: pex-mode-test",
+                        "title: PEX Mode Test",
+                        "toolchain: {toa: '0.3.1', rnl: '0.7.0', laylark: '0.2'}",
+                        "pdk: {id: mock-ext, maturity: release, path: ''}",
+                        "execution:",
+                        "  simulator: {backend: ngspice, command: ngspice}",
+                        "  drc: {backend: pa-verify, command: pa-verify}",
+                        "  lvs: {backend: pa-verify, command: pa-verify}",
+                        f"  pex: {{backend: seancer, command: {seancer_shim.as_posix()}, job_type: layout.calibre-pex@1, mode: batch, extract: rcc}}",
+                        "paths: {runs: runs}",
+                    ]
+                )
+                + "\n",
+            )
+
+            # Default handoff must not crash on execution.pex.mode=batch
+            p_ho = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--json",
+                    "verify",
+                    "--kind",
+                    "pex",
+                    "--gds",
+                    str(gds),
+                    "--schematic",
+                    str(sch),
+                    "--top",
+                    "top",
+                    "--run-id",
+                    "ut-pex-ho",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_ho.returncode, 2, p_ho.stdout + p_ho.stderr)
+            ho_out = json.loads(p_ho.stdout)
+            self.assertEqual(ho_out["status"], "handoff")
+            self.assertEqual(ho_out["pex"]["mode"], "batch")
+            self.assertEqual(ho_out["pex"]["extract"], "rcc")
+
+            # Live --submit with --pex-mode rc overrides extract while keeping --mode batch
+            p_sub = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--json",
+                    "verify",
+                    "--kind",
+                    "pex",
+                    "--gds",
+                    str(gds),
+                    "--schematic",
+                    str(sch),
+                    "--top",
+                    "top",
+                    "--pex-mode",
+                    "rc",
+                    "--submit",
+                    "--skip-usage-check",
+                    "--fetch",
+                    "none",
+                    "--run-id",
+                    "ut-pex-sub",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_sub.returncode, 0, p_sub.stdout + p_sub.stderr)
+            logged = [json.loads(ln) for ln in cmd_log.read_text(encoding="utf-8").splitlines()]
+            self.assertIn("--mode", logged[-1])
+            self.assertEqual(logged[-1][logged[-1].index("--mode") + 1], "batch")
+            self.assertIn("extract=rc", logged[-1])
+
+            # 2. pa-verify PEX allows c|rc and rejects rcc
+            _write_lf(
+                root / "project.yaml",
+                "\n".join(
+                    [
+                        "schema: plain-analog-project/1",
+                        "name: pex-mode-test",
+                        "title: PEX Mode Test",
+                        "toolchain: {toa: '0.3.1', rnl: '0.7.0', laylark: '0.2'}",
+                        "pdk: {id: mock180, maturity: placeholder, path: ''}",
+                        "execution:",
+                        "  simulator: {backend: ngspice, command: ngspice}",
+                        "  drc: {backend: pa-verify, command: pa-verify}",
+                        "  lvs: {backend: pa-verify, command: pa-verify}",
+                        "  pex: {backend: pa-verify, command: pa-verify, mode: rc}",
+                        "paths: {runs: runs}",
+                    ]
+                )
+                + "\n",
+            )
+            p_pv_ok = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--json",
+                    "verify",
+                    "--kind",
+                    "pex",
+                    "--gds",
+                    str(gds),
+                    "--dry-run",
+                    "--run-id",
+                    "ut-pv-rc",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_pv_ok.returncode, 0, p_pv_ok.stdout + p_pv_ok.stderr)
+            pv_out = json.loads(p_pv_ok.stdout)
+            self.assertEqual(pv_out["pex"]["mode"], "rc")
+
+            p_pv_bad = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--json",
+                    "verify",
+                    "--kind",
+                    "pex",
+                    "--gds",
+                    str(gds),
+                    "--pex-mode",
+                    "rcc",
+                    "--dry-run",
+                    "--run-id",
+                    "ut-pv-rcc",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_pv_bad.returncode, 1, p_pv_bad.stdout + p_pv_bad.stderr)
+            self.assertIn("Unsupported pa-verify PEX mode", p_pv_bad.stdout)
+
+    def test_seancer_lvs_uses_schematic_top_not_subckt(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-lvs-top-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            root.mkdir()
+            gds = tmp / "cell.gds"
+            gds.write_bytes(b"GDS")
+            sch = tmp / "cell.cdl"
+            _write_lf(sch, ".SUBCKT sch_top a b\n.ENDS\n")
+
+            cmd_log = tmp / "seancer_lvs_cmds.jsonl"
+            mock_seancer_py = tmp / "mock_seancer_lvs.py"
+            _write_lf(
+                mock_seancer_py,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "args = sys.argv[1:]",
+                        f"with open({str(cmd_log)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps(args) + '\\n')",
+                        "print(json.dumps({'ok': True, 'handle': 'h-lvs', 'state': 'succeeded', 'verdict': 'pass'}))",
+                    ]
+                )
+                + "\n",
+            )
+            seancer_shim = _make_shim(tmp / "bin", "seancer", mock_seancer_py)
+
+            _write_lf(
+                root / "project.yaml",
+                "\n".join(
+                    [
+                        "schema: plain-analog-project/1",
+                        "name: lvs-top-test",
+                        "title: LVS Top Test",
+                        "toolchain: {toa: '0.3.1', rnl: '0.7.0', laylark: '0.2'}",
+                        "pdk: {id: mock-ext, maturity: release, path: ''}",
+                        "execution:",
+                        "  simulator: {backend: ngspice, command: ngspice}",
+                        "  drc: {backend: seancer, command: seancer}",
+                        f"  lvs: {{backend: seancer, command: {seancer_shim.as_posix()}, job_type: layout.calibre-lvs@1, format: cdl}}",
+                        "  pex: {backend: seancer, command: seancer}",
+                        "paths: {runs: runs}",
+                    ]
+                )
+                + "\n",
+            )
+            p_lvs = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--json",
+                    "verify",
+                    "--kind",
+                    "lvs",
+                    "--gds",
+                    str(gds),
+                    "--schematic",
+                    str(sch),
+                    "--top",
+                    "lay_top",
+                    "--subckt",
+                    "sch_top",
+                    "--submit",
+                    "--skip-usage-check",
+                    "--fetch",
+                    "none",
+                    "--run-id",
+                    "ut-lvs-schtop",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_lvs.returncode, 0, p_lvs.stdout + p_lvs.stderr)
+            logged = [json.loads(ln) for ln in cmd_log.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(logged)
+            args_list = logged[-1]
+            self.assertIn("top=lay_top", args_list)
+            self.assertIn("schematic_top=sch_top", args_list)
+            self.assertNotIn("subckt=sch_top", args_list)
+
+    def test_sim_analyze_no_pycache_pollution(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-nopyc-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            root.mkdir()
+            tbn_dir = root / "toa-lib" / ("tbn_" + "a" * 40)
+            tbn_dir.mkdir(parents=True)
+            _write_lf(tbn_dir / "helper_mod.py", "GAIN_DB = 55.0\n")
+            analyze_py = tbn_dir / "analyze.py"
+            _write_lf(
+                analyze_py,
+                "\n".join(
+                    [
+                        "import json, os, sys",
+                        "from pathlib import Path",
+                        "sys.path.insert(0, str(Path(__file__).resolve().parent))",
+                        "import helper_mod",
+                        "out_dir = Path(sys.argv[2])",
+                        "out_dir.mkdir(parents=True, exist_ok=True)",
+                        "payload = {",
+                        "  'gain_db': helper_mod.GAIN_DB,",
+                        "  'dont_write_bytecode': sys.dont_write_bytecode,",
+                        "  'env_flag': os.environ.get('PYTHONDONTWRITEBYTECODE'),",
+                        "}",
+                        "(out_dir / 'metrics.json').write_text(json.dumps(payload), encoding='utf-8')",
+                    ]
+                )
+                + "\n",
+            )
+
+            mock_toa_py = tmp / "mock_toa.py"
+            _write_lf(
+                mock_toa_py,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        "out_dir = Path(args[args.index('-o') + 1])",
+                        "out_dir.mkdir(parents=True, exist_ok=True)",
+                        "(out_dir / 'top.cir').write_text('* top\\n.end\\n', encoding='utf-8')",
+                        "run_json = {",
+                        "  'top': 'top.cir',",
+                        "  'simulator': {'results': 'results'},",
+                        f"  'analysis': {{'entry': {str(analyze_py)!r}}},",
+                        "}",
+                        "(out_dir / 'toa-run.json').write_text(json.dumps(run_json), encoding='utf-8')",
+                        "print(json.dumps({'kind': 'result', 'ok': True}))",
+                    ]
+                )
+                + "\n",
+            )
+            mock_ng_py = tmp / "mock_ngspice.py"
+            _write_lf(mock_ng_py, "import sys\nsys.exit(0)\n")
+            toa_shim = _make_shim(tmp / "bin", "toa", mock_toa_py)
+            ng_shim = _make_shim(tmp / "bin", "ngspice", mock_ng_py)
+
+            _write_lf(
+                root / "project.yaml",
+                "\n".join(
+                    [
+                        "schema: plain-analog-project/1",
+                        "name: nopyc-test",
+                        "title: No Pycache Test",
+                        "toolchain: {toa: '0.3.1', rnl: '0.7.0', laylark: '0.2'}",
+                        "pdk: {id: mock180, maturity: placeholder, path: ''}",
+                        "execution:",
+                        f"  simulator: {{backend: ngspice, command: {ng_shim.as_posix()}, flags: ['-b']}}",
+                        "  drc: {backend: pa-verify, command: pa-verify}",
+                        "  lvs: {backend: pa-verify, command: pa-verify}",
+                        "  pex: {backend: pa-verify, command: pa-verify, mode: rc}",
+                        "paths: {runs: runs}",
+                    ]
+                )
+                + "\n",
+            )
+            env_clear = dict(os.environ)
+            env_clear.pop("PYTHONDONTWRITEBYTECODE", None)
+            p_sim = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--toa",
+                    str(toa_shim),
+                    "--json",
+                    "sim",
+                    "--tpl",
+                    "tpl_draft-nopyc",
+                    "--allow-analyze",
+                    "--run-id",
+                    "ut-nopyc",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_clear,
+            )
+            self.assertEqual(p_sim.returncode, 0, p_sim.stdout + p_sim.stderr)
+            out = json.loads(p_sim.stdout)
+            self.assertEqual(out["status"], "verified")
+            self.assertEqual(out["metrics"]["gain_db"], 55.0)
+            self.assertTrue(out["metrics"]["dont_write_bytecode"])
+            self.assertEqual(out["metrics"]["env_flag"], "1")
+            an_step = next(s for s in out["steps"] if s["step"] == "analyze")
+            self.assertEqual(an_step["cmd"][1], "-B")
+            self.assertFalse((tbn_dir / "__pycache__").exists())
+
+    def test_layout_max_check_work_passthrough(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-mcw-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            _make_minimal_repo(root, toa_lib="lib")
+            _write_lf(
+                root / "project.yaml",
+                "\n".join(
+                    [
+                        "schema: plain-analog-project/1",
+                        "name: mcw-test",
+                        "title: Max Check Work Test",
+                        "toolchain: {toa: '0.3.1', rnl: '0.7.0', laylark: '0.2'}",
+                        "pdk: {id: mock180, maturity: placeholder, path: ''}",
+                        "execution:",
+                        "  layout: {max_check_work: 250000}",
+                        "  simulator: {backend: ngspice, command: ngspice}",
+                        "  drc: {backend: pa-verify, command: pa-verify}",
+                        "  lvs: {backend: pa-verify, command: pa-verify}",
+                        "  pex: {backend: pa-verify, command: pa-verify, mode: rc}",
+                        "paths: {toa_lib: lib, runs: runs}",
+                    ]
+                )
+                + "\n",
+            )
+            lay_dir = root / "lib" / "lay_draft-mcw"
+            _write_lf(lay_dir / "toa.yaml", "toa: 1\ntype: lay\ntitle: MCW\nlicense: MIT\n")
+            _write_lf(lay_dir / "lay.yaml", "kind: laylark\n")
+
+            mock_toa_py = tmp / "mock_toa.py"
+            _write_lf(mock_toa_py, "import json\nprint(json.dumps({'kind': 'result', 'ok': True}))\n")
+            toa_shim = _make_shim(tmp / "bin", "toa", mock_toa_py)
+
+            # 1. From project.yaml execution.layout.max_check_work
+            p_cfg = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--toa",
+                    str(toa_shim),
+                    "--json",
+                    "layout",
+                    "--lay",
+                    "lay_draft-mcw",
+                    "--dry-run",
+                    "--run-id",
+                    "ut-mcw-cfg",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_cfg.returncode, 0, p_cfg.stdout + p_cfg.stderr)
+            out_cfg = json.loads(p_cfg.stdout)
+            steps_cfg = {s["step"]: s["cmd"] for s in out_cfg["steps"]}
+            self.assertNotIn("--max-check-work", steps_cfg["laylark_check_deep"])
+            self.assertEqual(
+                steps_cfg["laylark_build_full"][steps_cfg["laylark_build_full"].index("--max-check-work") + 1],
+                "250000",
+            )
+            self.assertEqual(
+                steps_cfg["laylark_assert_replay"][steps_cfg["laylark_assert_replay"].index("--max-check-work") + 1],
+                "250000",
+            )
+
+            # 2. CLI --max-check-work overrides project.yaml
+            p_cli = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--toa",
+                    str(toa_shim),
+                    "--json",
+                    "layout",
+                    "--lay",
+                    "lay_draft-mcw",
+                    "--max-check-work",
+                    "900000",
+                    "--dry-run",
+                    "--run-id",
+                    "ut-mcw-cli",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_cli.returncode, 0, p_cli.stdout + p_cli.stderr)
+            out_cli = json.loads(p_cli.stdout)
+            steps_cli = {s["step"]: s["cmd"] for s in out_cli["steps"]}
+            self.assertEqual(
+                steps_cli["laylark_build_full"][steps_cli["laylark_build_full"].index("--max-check-work") + 1],
+                "900000",
+            )
+            self.assertEqual(
+                steps_cli["laylark_assert_replay"][steps_cli["laylark_assert_replay"].index("--max-check-work") + 1],
+                "900000",
+            )
+
+    def test_canonical_pdk_slot_and_legacy_native_mount(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-pdkslot-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            _make_minimal_repo(root, toa_lib="lib")
+
+            # PDK A: top-level laylark_root in pdk.json pointing to backend/laylark
+            pdk_a = tmp / "pdk_a"
+            (pdk_a / "backend" / "laylark").mkdir(parents=True)
+            _write_lf(pdk_a / "pdk.json", json.dumps({"schema": "plain-analog-pdk/1", "laylark_root": "backend/laylark"}) + "\n")
+            self.assertEqual(run_flow.resolve_laylark_pdk_root(pdk_a), (pdk_a / "backend" / "laylark").resolve())
+
+            # PDK B: no pdk.json, .lyk files directly under backend/laylark alongside backend/laylark/native
+            pdk_b = tmp / "pdk_b"
+            _write_lf(pdk_b / "backend" / "laylark" / "tech.lyk", "# tech\n")
+            (pdk_b / "backend" / "laylark" / "native").mkdir(parents=True)
+            self.assertEqual(run_flow.resolve_laylark_pdk_root(pdk_b), (pdk_b / "backend" / "laylark").resolve())
+            self.assertEqual(run_flow.resolve_laylark_native_root(pdk_b), (pdk_b / "backend" / "laylark" / "native").resolve())
+
+            lay_dir = root / "lib" / "lay_draft-canon"
+            _write_lf(lay_dir / "toa.yaml", "toa: 1\ntype: lay\ntitle: Canon\nlicense: MIT\n")
+            _write_lf(lay_dir / "lay.yaml", "kind: laylark\nuses:\n  pdk: external\n")
+
+            mock_toa_py = tmp / "mock_toa.py"
+            _write_lf(mock_toa_py, "import json\nprint(json.dumps({'kind': 'result', 'ok': True}))\n")
+            toa_shim = _make_shim(tmp / "bin", "toa", mock_toa_py)
+
+            p = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--pdk",
+                    str(pdk_a),
+                    "--toa",
+                    str(toa_shim),
+                    "--json",
+                    "layout",
+                    "--lay",
+                    "lay_draft-canon",
+                    "--dry-run",
+                    "--run-id",
+                    "ut-canon-pdk",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            out = json.loads(p.stdout)
+            asm_cmd = out["steps"][0]["cmd"]
+            self.assertIn(f"pdk={(pdk_a / 'backend' / 'laylark').resolve()}", asm_cmd)
+            self.assertFalse(any(tok.startswith("native=") for tok in asm_cmd))
 
 
 if __name__ == "__main__":

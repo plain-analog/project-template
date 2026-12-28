@@ -203,10 +203,19 @@ def write_workspace_list(
     return ws_path
 
 
-def run_cmd(cmd: list[str], cwd: Path, dry_run: bool) -> dict[str, Any]:
+def run_cmd(
+    cmd: list[str],
+    cwd: Path,
+    dry_run: bool,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
     if dry_run:
         return {"cmd": cmd, "cwd": str(cwd), "dry_run": True, "returncode": 0, "stdout": "", "stderr": ""}
-    proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, check=False)
+    proc_env = dict(os.environ)
+    proc_env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    if env:
+        proc_env.update(env)
+    proc = subprocess.run(cmd, cwd=str(cwd), env=proc_env, capture_output=True, text=True, check=False)
     return {
         "cmd": cmd,
         "cwd": str(cwd),
@@ -268,14 +277,18 @@ def _snippet(text: str, limit: int = 2000) -> str:
 
 
 def resolve_laylark_pdk_root(pdk_dir: Path | None) -> Path | None:
-    """Resolve @pdk Laylark root: pdk.json capabilities.layout.laylark_root -> backend/laylark/tech -> backend/laylark."""
+    """Resolve canonical @pdk Laylark root: pdk.json laylark_root -> backend/laylark (or backend/laylark/tech)."""
     if not pdk_dir or not pdk_dir.is_dir():
         return None
     pdk_json = pdk_dir / "pdk.json"
     if pdk_json.is_file():
         try:
             meta = json.loads(pdk_json.read_text(encoding="utf-8"))
-            rel = ((meta.get("capabilities") or {}).get("layout") or {}).get("laylark_root")
+            rel = (
+                ((meta.get("capabilities") or {}).get("layout") or {}).get("laylark_root")
+                or meta.get("laylark_root")
+                or (meta.get("backend") or {}).get("laylark_root")
+            )
             if isinstance(rel, str) and rel.strip():
                 cand = Path(rel.strip()).expanduser()
                 if not cand.is_absolute():
@@ -284,24 +297,30 @@ def resolve_laylark_pdk_root(pdk_dir: Path | None) -> Path | None:
                     return cand.resolve()
         except (json.JSONDecodeError, OSError):
             pass
-    pdk_tech = pdk_dir / "backend" / "laylark" / "tech"
+    pdk_lyk = pdk_dir / "backend" / "laylark"
+    pdk_tech = pdk_lyk / "tech"
+    if pdk_lyk.is_dir() and any(pdk_lyk.glob("*.lyk")):
+        return pdk_lyk.resolve()
     if pdk_tech.is_dir():
         return pdk_tech.resolve()
-    pdk_lyk = pdk_dir / "backend" / "laylark"
     if pdk_lyk.is_dir():
         return pdk_lyk.resolve()
     return None
 
 
 def resolve_laylark_native_root(pdk_dir: Path | None) -> Path | None:
-    """Resolve @native Laylark root: pdk.json capabilities.layout.native_root -> backend/laylark/native."""
+    """Resolve legacy @native Laylark root: pdk.json native_root -> backend/laylark/native."""
     if not pdk_dir or not pdk_dir.is_dir():
         return None
     pdk_json = pdk_dir / "pdk.json"
     if pdk_json.is_file():
         try:
             meta = json.loads(pdk_json.read_text(encoding="utf-8"))
-            rel = ((meta.get("capabilities") or {}).get("layout") or {}).get("native_root")
+            rel = (
+                ((meta.get("capabilities") or {}).get("layout") or {}).get("native_root")
+                or meta.get("native_root")
+                or (meta.get("backend") or {}).get("native_root")
+            )
             if isinstance(rel, str) and rel.strip():
                 cand = Path(rel.strip()).expanduser()
                 if not cand.is_absolute():
@@ -312,6 +331,21 @@ def resolve_laylark_native_root(pdk_dir: Path | None) -> Path | None:
             pass
     default_native = pdk_dir / "backend" / "laylark" / "native"
     return default_native.resolve() if default_native.is_dir() else None
+
+
+def _lay_uses_external_slot(lay_yaml_text: str, slot: str) -> bool:
+    """Return True if lay.yaml declares `uses.<slot>: external`."""
+    if not lay_yaml_text.strip():
+        return False
+    try:
+        data = parse_simple_yaml(lay_yaml_text)
+        uses = data.get("uses")
+        if isinstance(uses, dict):
+            return str(uses.get(slot) or "").strip().lower() == "external"
+    except Exception:
+        pass
+    uncommented = "\n".join(line.split("#", 1)[0] for line in lay_yaml_text.splitlines())
+    return bool(re.search(rf"\b{re.escape(slot)}\s*:\s*['\"]?external['\"]?\b", uncommented))
 
 
 def _needs_lang_switch(
@@ -1240,43 +1274,54 @@ def _stage_seancer_sim_bundle(
 
 
 def _resolve_calibre_pex_extract(
-    pdk_dir: Path | None, pex_cfg: dict[str, Any], cli_extract: str | None
+    pdk_dir: Path | None,
+    pex_cfg: dict[str, Any],
+    cli_extract: str | None,
+    cli_pex_mode: str | None = None,
+    *,
+    default: str | None = "rcc",
 ) -> str | None:
-    """Resolve Calibre PEX extract mode: CLI --extract > execution.pex.extract > calibre.json default_extract."""
-    for raw in (cli_extract, pex_cfg.get("extract")):
+    """Resolve remote Calibre PEX extract mode.
+
+    Precedence:
+      1. CLI --extract
+      2. CLI --pex-mode (rcc|rc|c|r)
+      3. execution.pex.extract
+      4. calibre.json jobs.pex.default_extract
+      5. default ('rcc')
+    """
+    for raw in (cli_extract, cli_pex_mode, pex_cfg.get("extract")):
         val = str(raw or "").strip().lower()
-        if val:
+        if val in ("rcc", "rc", "c", "r"):
             return val
-    if not pdk_dir or not pdk_dir.is_dir():
-        return None
+    if pdk_dir and pdk_dir.is_dir():
+        candidates: list[Path] = [
+            pdk_dir / "verification" / "calibre.json",
+            pdk_dir / "verification" / "pex" / "calibre.json",
+            pdk_dir / "calibre.json",
+        ]
+        pdk_json = pdk_dir / "pdk.json"
+        if pdk_json.is_file():
+            try:
+                meta = json.loads(pdk_json.read_text(encoding="utf-8"))
+                pex_entries = ((meta.get("capabilities") or {}).get("pex") or {}).get("entries") or []
+                for ent in pex_entries:
+                    if isinstance(ent, str) and ent.lower().endswith("calibre.json"):
+                        candidates.insert(0, pdk_dir / ent)
+            except (json.JSONDecodeError, OSError):
+                pass
 
-    candidates: list[Path] = [
-        pdk_dir / "verification" / "calibre.json",
-        pdk_dir / "verification" / "pex" / "calibre.json",
-        pdk_dir / "calibre.json",
-    ]
-    pdk_json = pdk_dir / "pdk.json"
-    if pdk_json.is_file():
-        try:
-            meta = json.loads(pdk_json.read_text(encoding="utf-8"))
-            pex_entries = ((meta.get("capabilities") or {}).get("pex") or {}).get("entries") or []
-            for ent in pex_entries:
-                if isinstance(ent, str) and ent.lower().endswith("calibre.json"):
-                    candidates.insert(0, pdk_dir / ent)
-        except (json.JSONDecodeError, OSError):
-            pass
-
-    for cal_path in candidates:
-        if not cal_path.is_file():
-            continue
-        try:
-            cal_data = json.loads(cal_path.read_text(encoding="utf-8"))
-            val = str(((cal_data.get("jobs") or {}).get("pex") or {}).get("default_extract") or "").strip().lower()
-            if val:
-                return val
-        except (json.JSONDecodeError, OSError):
-            continue
-    return None
+        for cal_path in candidates:
+            if not cal_path.is_file():
+                continue
+            try:
+                cal_data = json.loads(cal_path.read_text(encoding="utf-8"))
+                val = str(((cal_data.get("jobs") or {}).get("pex") or {}).get("default_extract") or "").strip().lower()
+                if val:
+                    return val
+            except (json.JSONDecodeError, OSError):
+                continue
+    return default
 
 
 def _preflight_seancer_usage(
@@ -1734,8 +1779,8 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
         else:
             out_dir = run_dir / "analysis"
             out_dir.mkdir(parents=True, exist_ok=True)
-            an_cmd = [sys.executable, str(analysis_entry), str(results_dir), str(out_dir)]
-            an_res = run_cmd(an_cmd, cwd=sim_dir, dry_run=False)
+            an_cmd = [sys.executable, "-B", str(analysis_entry), str(results_dir), str(out_dir)]
+            an_res = run_cmd(an_cmd, cwd=sim_dir, dry_run=False, env={"PYTHONDONTWRITEBYTECODE": "1"})
             steps.append({"step": "analyze", "returncode": an_res["returncode"], "cmd": an_cmd})
             if an_res["returncode"] != 0:
                 summary["status"] = "failed"
@@ -1805,7 +1850,7 @@ def cmd_layout(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
     if (
         pdk_dir
         and not any(m.startswith("pdk=") for m in mounts)
-        and re.search(r"\bpdk\s*:\s*external\b", lay_yaml_text)
+        and _lay_uses_external_slot(lay_yaml_text, "pdk")
     ):
         pdk_lyk = resolve_laylark_pdk_root(pdk_dir)
         if pdk_lyk is not None:
@@ -1813,7 +1858,7 @@ def cmd_layout(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
     if (
         pdk_dir
         and not any(m.startswith("native=") for m in mounts)
-        and re.search(r"\bnative\s*:\s*external\b", lay_yaml_text)
+        and _lay_uses_external_slot(lay_yaml_text, "native")
     ):
         native_lyk = resolve_laylark_native_root(pdk_dir)
         if native_lyk is not None:
@@ -1843,6 +1888,18 @@ def cmd_layout(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
     if not args.dry_run:
         _apply_pdk_maturity_to_eval_config(eval_cfg, pdk_maturity)
     use_production = bool(args.production) or (pdk_maturity == "release")
+
+    layout_cfg = (project.get("execution") or {}).get("layout") or {}
+    raw_max_work = (
+        args.max_check_work
+        if getattr(args, "max_check_work", None) is not None
+        else layout_cfg.get("max_check_work")
+    )
+    max_check_work: int | None = None
+    if raw_max_work is not None and str(raw_max_work).strip() != "":
+        max_check_work = int(raw_max_work)
+        if max_check_work <= 0:
+            raise ValueError(f"max_check_work must be a positive integer, got {max_check_work}.")
 
     ll = laylark_bin or "laylark"
     check_cmd = [ll, "check", "--config", str(eval_cfg), "--deep", "--json"]
@@ -1874,6 +1931,9 @@ def cmd_layout(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
         "violation,unchecked",
         "--json",
     ]
+    if max_check_work is not None:
+        build_cmd.extend(["--max-check-work", str(max_check_work)])
+        assert_cmd.extend(["--max-check-work", str(max_check_work)])
 
     ok = True
     assert_summary: Any = None
@@ -2554,6 +2614,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                     raise RuntimeError("LVS requires --ckt or --schematic.")
                 job_kind = str(lvs_cfg.get("job_type") or "layout.calibre-lvs@1")
                 remote_pdk = str(lvs_cfg.get("pdk") or (project.get("pdk") or {}).get("id") or "").strip()
+                extra_lvs_params = lvs_cfg.get("params") if isinstance(lvs_cfg.get("params"), dict) else {}
                 sets = []
                 if remote_pdk:
                     sets.append(("pdk", remote_pdk))
@@ -2561,9 +2622,9 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                     sets.append(("rule", str(lvs_cfg["rule"])))
                 if args.top:
                     sets.append(("top", args.top))
-                if subckt_name and subckt_name != args.top:
-                    sets.append(("subckt", subckt_name))
-                for k, v in (lvs_cfg.get("params") or {}).items():
+                if subckt_name and subckt_name != args.top and "schematic_top" not in extra_lvs_params:
+                    sets.append(("schematic_top", subckt_name))
+                for k, v in extra_lvs_params.items():
                     sets.append((str(k), str(v)))
                 lvs_submit_cfg = dict(lvs_cfg)
                 lvs_submit_cfg.setdefault("mode", "batch")
@@ -2628,9 +2689,6 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
     if not failed and need_pex:
         pex_cfg = exe.get("pex") or {}
         backend = pex_cfg.get("backend", "pa-verify")
-        pex_mode = str(args.pex_mode or pex_cfg.get("mode") or "rc").strip().lower()
-        if pex_mode not in ("c", "rc"):
-            raise ValueError(f"Unsupported PEX mode: {pex_mode!r} (expected 'c' or 'rc').")
         pex_stem = args.top or subckt_name or gds_path.stem
         pex_out = (
             Path(args.pex_out).expanduser().resolve()
@@ -2640,6 +2698,9 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
         pex_stack = Path(args.pex_stack).expanduser().resolve() if args.pex_stack else None
 
         if backend == "pa-verify":
+            pex_mode = str(args.pex_mode or pex_cfg.get("mode") or "rc").strip().lower()
+            if pex_mode not in ("c", "rc"):
+                raise ValueError(f"Unsupported pa-verify PEX mode: {pex_mode!r} (expected 'c' or 'rc').")
             pa_ver_bin = find_tool(str(pex_cfg.get("command") or "pa-verify"), None, prefix)
             st, pex_result, step = _run_pa_verify_pex(
                 pa_ver_bin=pa_ver_bin,
@@ -2665,9 +2726,14 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 raise RuntimeError("seancer binary not found on PATH or --prefix / PLAIN_ANALOG_HOME.")
             if not base_netlist_path and not args.dry_run:
                 raise RuntimeError("Remote seancer PEX requires --ckt or --schematic.")
+            sched_mode = str(pex_cfg.get("mode") or "batch").strip().lower()
+            if sched_mode not in ("batch", "call"):
+                raise ValueError(
+                    f"Unsupported Seancer PEX scheduling mode: {sched_mode!r} (expected 'batch' or 'call')."
+                )
             job_kind = str(pex_cfg.get("job_type") or "layout.calibre-pex@1")
             remote_pdk = str(pex_cfg.get("pdk") or (project.get("pdk") or {}).get("id") or "").strip()
-            pex_extract = _resolve_calibre_pex_extract(pdk_dir, pex_cfg, args.extract)
+            pex_extract = _resolve_calibre_pex_extract(pdk_dir, pex_cfg, args.extract, args.pex_mode)
             extra_pex_params = pex_cfg.get("params") if isinstance(pex_cfg.get("params"), dict) else {}
             sets = []
             if remote_pdk:
@@ -2678,10 +2744,12 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 sets.append(("extract", pex_extract))
             if args.top:
                 sets.append(("top", args.top))
+            if subckt_name and subckt_name != args.top and "schematic_top" not in extra_pex_params:
+                sets.append(("schematic_top", subckt_name))
             for k, v in extra_pex_params.items():
                 sets.append((str(k), str(v)))
             pex_submit_cfg = dict(pex_cfg)
-            pex_submit_cfg.setdefault("mode", "batch")
+            pex_submit_cfg["mode"] = sched_mode
             s_status, pex_result, s_steps = _submit_seancer_job(
                 seancer_bin=seancer_bin,
                 job_kind=job_kind,
@@ -2706,7 +2774,15 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
             if s_status == "failed":
                 failed = True
         else:
-            pex_extract = _resolve_calibre_pex_extract(pdk_dir, pex_cfg, args.extract)
+            if backend == "seancer":
+                handoff_mode = str(pex_cfg.get("mode") or "batch").strip().lower()
+                if handoff_mode not in ("batch", "call"):
+                    raise ValueError(
+                        f"Unsupported Seancer PEX scheduling mode: {handoff_mode!r} (expected 'batch' or 'call')."
+                    )
+            else:
+                handoff_mode = str(args.pex_mode or pex_cfg.get("mode") or "rc").strip().lower()
+            pex_extract = _resolve_calibre_pex_extract(pdk_dir, pex_cfg, args.extract, args.pex_mode)
             handoff = run_dir / f"{backend}-pex-handoff.json"
             if not args.dry_run:
                 handoff.write_text(
@@ -2718,7 +2794,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                             "schematic": str(base_netlist_path) if base_netlist_path else None,
                             "top": args.top,
                             "subckt": subckt_name,
-                            "mode": pex_mode,
+                            "mode": handoff_mode,
                             "extract": pex_extract,
                             "out": str(pex_out),
                         },
@@ -2731,6 +2807,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 "status": "dry_run" if args.dry_run else "handoff",
                 "ok": False,
                 "backend": backend,
+                "mode": handoff_mode,
                 "extract": pex_extract,
                 "handoff": str(handoff),
             }
@@ -2857,6 +2934,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Force Laylark --production (rejects placeholder roots even if pdk.maturity is placeholder).",
     )
+    p_lay.add_argument(
+        "--max-check-work",
+        type=int,
+        default=None,
+        help="Optional Laylark assertion work budget forwarded as --max-check-work <N> to build --check and assert (overrides execution.layout.max_check_work).",
+    )
     p_lay.add_argument("--dry-run", action="store_true", help="Preview assembly and commands only.")
     p_lay.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output.")
 
@@ -2891,9 +2974,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_ver.add_argument(
         "--pex-mode",
-        choices=("c", "rc"),
+        choices=("c", "rc", "rcc"),
         default=None,
-        help="2.5D PEX extraction mode for pa-verify pex (default: execution.pex.mode or rc).",
+        help="PEX extraction mode: c|rc for pa-verify pex, or rcc|rc|c for remote Seancer PEX (overrides config).",
     )
     p_ver.add_argument(
         "--pex-no-coupling",

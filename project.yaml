@@ -60,6 +60,9 @@ execution:
 #   # Optional section-to-corner overrides (built-in normalizer handles tt_*/ss_*/ff_*/sf_*/fs_* and stat_mis* -> tt):
 #   corner_map: {}
 # execution:
+#   layout:
+#     # Optional Laylark assertion work budget forwarded to build --check and assert:
+#     max_check_work: 500000
 #   simulator:
 #     backend: seancer
 #     command: seancer
@@ -81,6 +84,7 @@ execution:
 #     backend: seancer
 #     command: seancer
 #     job_type: layout.calibre-pex@1
+#     mode: batch
 #     extract: rcc
 #
 # Optional check_project.py leak-scan tuning (secrets & local handoffs always stay zero-tolerance):

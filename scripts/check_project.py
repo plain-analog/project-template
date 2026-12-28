@@ -534,6 +534,9 @@ def check_repo(
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
         rel_dir = Path(dirpath).relative_to(root)
         for fname in filenames:
+            # Skip linked Git worktree '.git' pointer files (e.g. 'gitdir: ...')
+            if fname == ".git":
+                continue
             fpath = Path(dirpath) / fname
             rel_str = (rel_dir / fname).as_posix()
             if fname in LOCAL_HANDOFF_FILES and not rel_str.startswith(SKILL_HANDOFF_EXEMPT_PREFIXES):
