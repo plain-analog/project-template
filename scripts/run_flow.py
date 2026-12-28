@@ -9,9 +9,10 @@ Supports:
             execute Laylark deep check, full build with
             --check-level full --fail-on violation,unchecked, and offline
             laylark assert replay in a disjoint output directory.
-  - verify: Run headless read-only DRC/LVS via `pa-verify drc|lvs --pdk <pdk> ... --json`
-            (with backwards-compatible `klayout` / `seancer` / `custom` support) against
-            an assembled portable TOA ckt netlist.
+  - verify: Run headless read-only DRC, LVS, and/or 2.5D RC PEX via
+            `pa-verify drc|lvs|pex --pdk <pdk> ... --json` (with backwards-compatible
+            `klayout` / `seancer` / `custom` support) against an assembled portable
+            TOA ckt netlist.
 """
 
 from __future__ import annotations
@@ -1203,6 +1204,87 @@ def _run_pa_verify_lvs(
     return "failed", err_result, step
 
 
+def _run_pa_verify_pex(
+    *,
+    pa_ver_bin: str | None,
+    pdk_dir: Path | None,
+    gds_path: Path,
+    out_path: Path,
+    schematic_path: Path | None,
+    top: str | None,
+    mode: str,
+    no_coupling: bool,
+    stack_path: Path | None,
+    flags: list[Any],
+    run_dir: Path,
+    dry_run: bool,
+) -> tuple[str, Any, dict[str, Any]]:
+    if not dry_run:
+        if not pa_ver_bin:
+            raise RuntimeError(
+                "pa-verify binary not found on PATH or --prefix / PLAIN_ANALOG_HOME; install plain-analog/tools."
+            )
+        if not pdk_dir or not pdk_dir.is_dir():
+            raise RuntimeError(
+                "PDK directory not found for pa-verify; configure pdk.path or pass --pdk-path / --prefix."
+            )
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        pa_ver_bin or "pa-verify",
+        "pex",
+        "--pdk",
+        str(pdk_dir or "<pdk_dir>"),
+        "--gds",
+        str(gds_path),
+    ]
+    if schematic_path:
+        cmd.extend(["--schematic", str(schematic_path)])
+    if top:
+        cmd.extend(["--top", top])
+    cmd.extend(["--out", str(out_path), "--mode", mode])
+    if no_coupling:
+        cmd.append("--no-coupling")
+    if stack_path:
+        cmd.extend(["--stack", str(stack_path)])
+    cmd.append("--json")
+    for fl in flags:
+        cmd.append(str(fl))
+    res = run_cmd(cmd, cwd=run_dir, dry_run=dry_run)
+    parsed = _parse_json_maybe(res["stdout"])
+    step: dict[str, Any] = {"step": "pex_pa_verify", "returncode": res["returncode"], "cmd": cmd}
+    if dry_run:
+        return (
+            "dry_run",
+            {
+                "status": "dry_run",
+                "ok": True,
+                "backend": "pa-verify",
+                "mode": mode,
+                "out_file": str(out_path),
+                "cmd": cmd,
+            },
+            step,
+        )
+    if res["returncode"] == 0 and isinstance(parsed, dict) and parsed.get("ok") is True:
+        return "verified", parsed, step
+    if res["stdout"].strip():
+        step["stdout_snippet"] = _snippet(res["stdout"])
+    if res["stderr"].strip():
+        step["stderr_snippet"] = _snippet(res["stderr"])
+    err_result = (
+        parsed
+        if isinstance(parsed, dict)
+        else {
+            "status": "failed",
+            "ok": False,
+            "backend": "pa-verify",
+            "returncode": res["returncode"],
+            "error": _snippet(res["stderr"] or res["stdout"]),
+        }
+    )
+    return "failed", err_result, step
+
+
 def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], prefix: str | None) -> dict[str, Any]:
     pdk_dir = resolve_pdk_dir(root, project, args.pdk_path, prefix)
     run_dir = make_run_dir(root, project, "verify", args.run_id)
@@ -1211,6 +1293,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
     check_statuses: list[str] = []
     drc_result: Any = None
     lvs_result: Any = None
+    pex_result: Any = None
 
     gds_path = Path(args.gds).resolve()
     if not gds_path.is_file() and not args.dry_run:
@@ -1218,8 +1301,11 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
 
     py_runner = _find_klayout_runner(pdk_dir)
     failed = False
+    need_drc = args.kind in ("drc", "both", "all")
+    need_lvs = args.kind in ("lvs", "both", "all")
+    need_pex = args.kind in ("pex", "all")
 
-    if args.kind in ("drc", "both"):
+    if need_drc:
         drc_cfg = exe.get("drc") or {}
         backend = drc_cfg.get("backend", "pa-verify")
         if backend == "pa-verify":
@@ -1363,21 +1449,20 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
             steps.append({"step": f"drc_{backend}_handoff", "returncode": 0, "handoff": str(handoff)})
             check_statuses.append("dry_run" if args.dry_run else "handoff")
 
-    if not failed and args.kind in ("lvs", "both"):
-        lvs_cfg = exe.get("lvs") or {}
-        backend = lvs_cfg.get("backend", "pa-verify")
-        lvs_format = str(args.lvs_format or lvs_cfg.get("format") or "spice").strip().lower()
-        if lvs_format not in ("spice", "cdl"):
-            raise ValueError(f"Unsupported LVS netlist format: {lvs_format!r} (expected 'spice' or 'cdl').")
-        lvs_ext = "cdl" if lvs_format == "cdl" else "sp"
-        device_map_path = resolve_device_map(root, pdk_dir, lvs_cfg, args.device_map)
-        device_map_info: dict[str, Any] | None = None
-        netlist_path: Path | None = None
-        subckt_name: str | None = args.subckt
+    # Assemble shared reference schematic once when LVS and/or PEX is requested
+    lvs_cfg = exe.get("lvs") or {}
+    lvs_format = str(args.lvs_format or lvs_cfg.get("format") or "spice").strip().lower()
+    if lvs_format not in ("spice", "cdl"):
+        raise ValueError(f"Unsupported LVS netlist format: {lvs_format!r} (expected 'spice' or 'cdl').")
+    lvs_ext = "cdl" if lvs_format == "cdl" else "sp"
+    base_netlist_path: Path | None = None
+    subckt_name: str | None = args.subckt
+
+    if not failed and (need_lvs or need_pex):
         if args.ckt:
             toa_bin = find_tool("toa", args.toa, prefix)
             if not toa_bin:
-                raise RuntimeError("toa binary required to assemble --ckt for LVS.")
+                raise RuntimeError("toa binary required to assemble --ckt for LVS/PEX.")
             lib_dir = (root / (args.lib or (project.get("paths") or {}).get("toa_lib") or "toa-lib")).resolve()
             ckt_out = run_dir / "lvs-ckt"
             asm_cmd = [
@@ -1407,11 +1492,17 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 if top_rel:
                     cand = Path(top_rel)
                     top_sp = cand if cand.is_absolute() else (ckt_out / cand).resolve()
-                    netlist_path = _flatten_spice_includes(top_sp, ckt_out / f"flattened.{lvs_ext}")
+                    base_netlist_path = _flatten_spice_includes(top_sp, ckt_out / f"flattened.{lvs_ext}")
                 if not subckt_name and run_data.get("subckt"):
                     subckt_name = str(run_data["subckt"])
         elif args.schematic:
-            netlist_path = Path(args.schematic).resolve()
+            base_netlist_path = Path(args.schematic).resolve()
+
+    if not failed and need_lvs:
+        backend = lvs_cfg.get("backend", "pa-verify")
+        device_map_path = resolve_device_map(root, pdk_dir, lvs_cfg, args.device_map)
+        device_map_info: dict[str, Any] | None = None
+        netlist_path: Path | None = base_netlist_path
 
         if not failed and device_map_path and netlist_path and not args.dry_run:
             mapped_out = run_dir / "lvs-ckt" / f"lvs_mapped.{lvs_ext}"
@@ -1614,6 +1705,109 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 steps.append({"step": f"lvs_{backend}_handoff", "returncode": 0, "handoff": str(handoff)})
                 check_statuses.append("dry_run" if args.dry_run else "handoff")
 
+    if not failed and need_pex:
+        pex_cfg = exe.get("pex") or {}
+        backend = pex_cfg.get("backend", "pa-verify")
+        pex_mode = str(args.pex_mode or pex_cfg.get("mode") or "rc").strip().lower()
+        if pex_mode not in ("c", "rc"):
+            raise ValueError(f"Unsupported PEX mode: {pex_mode!r} (expected 'c' or 'rc').")
+        pex_stem = args.top or subckt_name or gds_path.stem
+        pex_out = (
+            Path(args.pex_out).expanduser().resolve()
+            if args.pex_out
+            else (run_dir / "pex" / f"{pex_stem}_pex.sp").resolve()
+        )
+        pex_stack = Path(args.pex_stack).expanduser().resolve() if args.pex_stack else None
+
+        if backend == "pa-verify":
+            pa_ver_bin = find_tool(str(pex_cfg.get("command") or "pa-verify"), None, prefix)
+            st, pex_result, step = _run_pa_verify_pex(
+                pa_ver_bin=pa_ver_bin,
+                pdk_dir=pdk_dir,
+                gds_path=gds_path,
+                out_path=pex_out,
+                schematic_path=base_netlist_path,
+                top=args.top or subckt_name,
+                mode=pex_mode,
+                no_coupling=bool(args.pex_no_coupling),
+                stack_path=pex_stack,
+                flags=list(pex_cfg.get("flags") or []),
+                run_dir=run_dir,
+                dry_run=args.dry_run,
+            )
+            steps.append(step)
+            check_statuses.append(st)
+            if st == "failed":
+                failed = True
+        elif backend == "seancer" and args.submit:
+            seancer_bin = find_tool(str(pex_cfg.get("command") or "seancer"), None, prefix)
+            if not seancer_bin:
+                raise RuntimeError("seancer binary not found on PATH or --prefix / PLAIN_ANALOG_HOME.")
+            if not base_netlist_path and not args.dry_run:
+                raise RuntimeError("Remote seancer PEX requires --ckt or --schematic.")
+            job_kind = str(pex_cfg.get("job_type") or "layout.calibre-pex@1")
+            remote_pdk = str(pex_cfg.get("pdk") or (project.get("pdk") or {}).get("id") or "").strip()
+            sets = []
+            if remote_pdk:
+                sets.append(("pdk", remote_pdk))
+            if pex_cfg.get("rule"):
+                sets.append(("rule", str(pex_cfg["rule"])))
+            if args.top:
+                sets.append(("top", args.top))
+            for k, v in (pex_cfg.get("params") or {}).items():
+                sets.append((str(k), str(v)))
+            pex_submit_cfg = dict(pex_cfg)
+            pex_submit_cfg.setdefault("mode", "batch")
+            s_status, pex_result, s_steps = _submit_seancer_job(
+                seancer_bin=seancer_bin,
+                job_kind=job_kind,
+                inputs=[
+                    ("layout", str(gds_path)),
+                    ("schematic", str(base_netlist_path or f"<assembled.{lvs_ext}>")),
+                ],
+                sets=sets,
+                run_id=f"{run_dir.name}-pex",
+                cfg=pex_submit_cfg,
+                wait=args.wait,
+                fetch_mode=args.fetch,
+                fetch_dir=run_dir / "pex-out",
+                cwd=run_dir,
+                dry_run=args.dry_run,
+                step_prefix="pex",
+            )
+            steps.extend(s_steps)
+            check_statuses.append(s_status)
+            if s_status == "failed":
+                failed = True
+        else:
+            handoff = run_dir / f"{backend}-pex-handoff.json"
+            if not args.dry_run:
+                handoff.write_text(
+                    json.dumps(
+                        {
+                            "backend": backend,
+                            "config": pex_cfg,
+                            "gds": str(gds_path),
+                            "schematic": str(base_netlist_path) if base_netlist_path else None,
+                            "top": args.top,
+                            "subckt": subckt_name,
+                            "mode": pex_mode,
+                            "out": str(pex_out),
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+            pex_result = {
+                "status": "dry_run" if args.dry_run else "handoff",
+                "ok": False,
+                "backend": backend,
+                "handoff": str(handoff),
+            }
+            steps.append({"step": f"pex_{backend}_handoff", "returncode": 0, "handoff": str(handoff)})
+            check_statuses.append("dry_run" if args.dry_run else "handoff")
+
     if failed or "failed" in check_statuses:
         status = "failed"
     elif args.dry_run:
@@ -1639,6 +1833,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
         "run_dir": str(run_dir),
         "drc": drc_result,
         "lvs": lvs_result,
+        "pex": pex_result,
         "steps": steps,
     }
     (run_dir / "verify-summary.json").write_text(
@@ -1714,8 +1909,13 @@ def main(argv: list[str] | None = None) -> int:
     p_lay.add_argument("--dry-run", action="store_true", help="Preview assembly and commands only.")
     p_lay.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output.")
 
-    p_ver = sub.add_parser("verify", help="Run read-only DRC and/or LVS via pa-verify or configured backend.")
-    p_ver.add_argument("--kind", choices=("drc", "lvs", "both"), default="both")
+    p_ver = sub.add_parser("verify", help="Run read-only DRC, LVS, and/or 2.5D PEX via pa-verify or configured backend.")
+    p_ver.add_argument(
+        "--kind",
+        choices=("drc", "lvs", "both", "pex", "all"),
+        default="both",
+        help="Verification stages: drc, lvs, both (drc+lvs), pex (2.5D RC extraction), or all (drc+lvs+pex).",
+    )
     p_ver.add_argument("--gds", required=True, help="Path to built layout GDS.")
     p_ver.add_argument("--ckt", default=None, help="TOA ckt object for LVS schematic assembly.")
     p_ver.add_argument("--schematic", default=None, help="Direct SPICE netlist path for LVS (if not using --ckt).")
@@ -1732,6 +1932,27 @@ def main(argv: list[str] | None = None) -> int:
         "--device-map",
         default=None,
         help="Optional declarative JSON mapping macro subcircuit calls (X...) to LVS primitives (M...).",
+    )
+    p_ver.add_argument(
+        "--pex-out",
+        default=None,
+        help="Output post-layout SPICE file path for PEX (default: runs/<id>/pex/<top>_pex.sp).",
+    )
+    p_ver.add_argument(
+        "--pex-mode",
+        choices=("c", "rc"),
+        default=None,
+        help="2.5D PEX extraction mode for pa-verify pex (default: execution.pex.mode or rc).",
+    )
+    p_ver.add_argument(
+        "--pex-no-coupling",
+        action="store_true",
+        help="Extract grounded capacitance only (--no-coupling) in pa-verify pex.",
+    )
+    p_ver.add_argument(
+        "--pex-stack",
+        default=None,
+        help="Optional explicit path to plain-analog-pex-stack/1 JSON file for pa-verify pex.",
     )
     p_ver.add_argument(
         "--submit",

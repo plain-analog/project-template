@@ -11,7 +11,7 @@ PlainAnalog links independent open formats rather than a monolithic binary datab
 | Library & Provenance | [**TOA 0.3**](https://true-openaccess.github.io/toa/) (`toa 0.3.1` + 9 type tools · [`true-openaccess/toa`](https://github.com/true-openaccess/toa)) | Content-addressed objects (`ifc`, `ckt`, `tbn`, `tpl`, `evd`, `adp`, `doc`, `lib`, `lay`) and reproducible handoffs (`toa-run.json`) |
 | Schematic Annotation | [**RNL 0.4**](https://rich-netlist.github.io/rnl/) (`rnl 0.7.0` · [`rich-netlist/rnl`](https://github.com/rich-netlist/rnl)) | Schematic symbols, `@AS` circuit semantics, placement, and routing stored inside SPICE/Spectre netlist comments |
 | Layout Generation | [**Laylark 0.2**](https://layout-lark.github.io/laylark/) (`laylark 0.2.0` · [`layout-lark/laylark`](https://github.com/layout-lark/laylark)) | Layout authoring tool (`.lyk`): deterministic rational-coordinate generators, GDSII export, design-intent assertions, and headless PNG/SVG rendering |
-| Execution Engines | `ngspice` (47+), `pa-verify` (open headless DRC/LVS CLI powered by headless KLayout), [**Seancer**](https://many-question.github.io/seancer/) (`0.2.0` · [`many-question/seancer`](https://github.com/many-question/seancer)), or `custom` | Swappable circuit simulation, headless DRC/LVS verification (swappable with Calibre, Magic, or Netgen), and parasitic extraction backends declared in `project.yaml` |
+| Execution Engines | `ngspice` (47+), `pa-verify` (`0.2.0` — headless DRC/LVS via `klayout.db` & zero-Qt `strmrun` Ruby decks for `sky130A`/`gf180mcuD`, plus 2.5D RC `pex`), [**Seancer**](https://many-question.github.io/seancer/) (`0.2.0` · [`many-question/seancer`](https://github.com/many-question/seancer)), or `custom` | Swappable circuit simulation, headless DRC/LVS verification, and post-layout RC parasitic extraction backends declared in `project.yaml` |
 
 Install and verify the toolchain with `plain-analog/tools` (`bootstrap.py` emits `plain-analog-doctor/1`; `mock180` installs automatically online with zero overrides):
 
@@ -28,14 +28,17 @@ python /path/to/plain-analog-tools/bootstrap.py doctor --prefix "$PLAIN_ANALOG_H
 python scripts/check_project.py --prefix "$PLAIN_ANALOG_HOME"
 ```
 
-Headless physical verification runs via **`pa-verify`** (`<prefix>/bin/pa-verify`, powered underneath by headless KLayout; swappable with Calibre, Magic, or Netgen in `project.yaml`):
+Headless physical verification and 2.5D RC extraction run via **`pa-verify`** (`<prefix>/bin/pa-verify`, supporting synthetic PDKs `mock180`–`mock28` and zero-Magic `sky130A`/`gf180mcuD` via bundled zero-Qt `strmrun`; swappable with Calibre or custom runners in `project.yaml`):
 
 ```sh
 pa-verify version --json
 pa-verify drc --pdk <pdk_dir> --gds runs/<id>/out/layout.gds --top <cell> --json
 pa-verify lvs --pdk <pdk_dir> --gds runs/<id>/out/layout.gds --schematic runs/<id>/lvs-ckt/flattened.sp --top <cell> --subckt <subckt> --json
+pa-verify pex --pdk <pdk_dir> --gds runs/<id>/out/layout.gds --schematic runs/<id>/lvs-ckt/flattened.sp --top <cell> --out runs/<id>/pex/post_layout.sp --mode rc --json
 pa-verify self-test --pdk <pdk_dir> --json
 ```
+
+Use `python scripts/run_flow.py verify --kind drc|lvs|both|pex|all ...` to dispatch `pa-verify` (or `seancer`) directly against TOA-assembled circuits.
 
 ## 2. Single-Source-of-Truth (SSOT) Netlist Rule
 
@@ -133,4 +136,4 @@ laylark --json render eval-config.json --annotate -o out/preview.png
    ```
    File lines in `*.source.jsonl` are honored **only** in the user's own untracked workspace lists, never inside library source lists. For Spectre or mixed-dialect SPICE/Spectre testbenches, `run_flow.py sim` passes `--lang-switch` to `toa tpl assemble` automatically (or on explicit `--lang-switch`).
 2. **Portable Layout Dual-Environment Binding (TOA Mode B)**: Declare `uses: {pdk: external}` in `lay.yaml` and load from `@pdk/tech.lyk`. `run_flow.py layout` resolves the `@pdk` root from `pdk.json` `capabilities.layout.laylark_root` first (relative to the PDK directory), falling back to `backend/laylark/tech` and `backend/laylark`. Assemble against a public synthetic PDK (`--mount pdk=PUBLIC_PDK`) or an authorized local PDK adapter (`--mount pdk=PRIVATE_ADAPTER`) using the exact same sealed upper-level `lay_<40-hex>`. Before sharing any draft publicly, sanitize private bindings with `toa lay sanitize` and preview disclosures with `toa source --publish ... -n`.
-3. **Swapping Execution Backends**: Edit `execution.simulator`, `execution.drc`, `execution.lvs`, and `execution.pex` in `project.yaml` to select `ngspice`, `pa-verify`, `magic`, `netgen`, `seancer`, or `custom` (legacy `klayout` remains accepted for backwards compatibility). Canonical `seancer` job kinds are `sim.spectre@1`, `layout.calibre-drc@1`, `layout.calibre-lvs@1`, and `layout.calibre-pex@1`. By default, `run_flow.py` emits a safe handoff JSON (`status: "handoff"`, exit `2`); add `--submit` (and optional `--wait 5m`) to invoke `seancer run <kind>` directly. Keep remote cluster credentials and endpoints exclusively in untracked user-level config files outside this repository.
+3. **Swapping Execution Backends**: Edit `execution.simulator`, `execution.drc`, `execution.lvs`, and `execution.pex` in `project.yaml` to select `ngspice`, `pa-verify`, `seancer`, or `custom` (legacy `klayout`, `magic`, and `netgen` remain accepted for compatibility). Canonical `seancer` job kinds are `sim.spectre@1`, `layout.calibre-drc@1`, `layout.calibre-lvs@1`, and `layout.calibre-pex@1`. By default, `run_flow.py` emits a safe handoff JSON (`status: "handoff"`, exit `2`); add `--submit` (and optional `--wait 5m`) to invoke `seancer run <kind>` directly. Keep remote cluster credentials and endpoints exclusively in untracked user-level config files outside this repository.

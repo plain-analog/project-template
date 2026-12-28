@@ -1,6 +1,6 @@
 # PlainAnalog Project Template
 
-A plain-text, AI-native analog and mixed-signal (AMS) IC project template built around independent open formats ([**TOA 0.3**](https://true-openaccess.github.io/toa/), [**RNL 0.4**](https://rich-netlist.github.io/rnl/), [**Laylark 0.2**](https://layout-lark.github.io/laylark/)) and swappable open or remote execution engines (`ngspice`, `pa-verify`, [**Seancer**](https://many-question.github.io/seancer/), or custom runners). Laylark 0.2 (`.lyk`) handles layout authoring and GDSII generation, while `pa-verify` (powered underneath by headless KLayout; swappable with Calibre, Magic, or Netgen) handles headless DRC/LVS physical verification.
+A plain-text, AI-native analog and mixed-signal (AMS) IC project template built around independent open formats ([**TOA 0.3**](https://true-openaccess.github.io/toa/), [**RNL 0.4**](https://rich-netlist.github.io/rnl/), [**Laylark 0.2**](https://layout-lark.github.io/laylark/)) and swappable open or remote execution engines (`ngspice`, `pa-verify`, [**Seancer**](https://many-question.github.io/seancer/), or custom runners). Laylark 0.2 (`.lyk`) handles layout authoring and GDSII generation, while `pa-verify` (`0.2.0`, powered by headless `klayout.db` and zero-Qt `strmrun` Ruby decks; swappable with Calibre or custom runners) handles headless DRC, LVS, and 2.5D RC PEX.
 
 > **Adopt at Any Layer:** PlainAnalog is a composable workflow proposal, not a monolithic EDA lock-in. Click **Use this template** to adopt the complete `G0`–`G5` workflow, or copy only the pieces you need—just `AGENTS.md` + `docs/`, just the TOA library structure, just RNL schematics, or just Laylark layout generators.
 
@@ -55,7 +55,7 @@ A plain-text, AI-native analog and mixed-signal (AMS) IC project template built 
 
 ## Mounting an External PDK or Remote Backend
 
-By default, `project.yaml` targets the clean-room MIT **`mock180`** reference PDK (one of 7 full-stack synthetic mock PDKs in `plain-analog/pdks`: `mini`, `mock180`, `mock130`, `mock90`, `mock65`, `mock40`, `mock28`) with local `ngspice` simulation and `pa-verify` headless DRC/LVS verification. To switch to a local read-only foundry or open-source PDK and/or a remote execution cluster:
+By default, `project.yaml` targets the clean-room MIT **`mock180`** reference PDK (part of the 8-PDK lineup in `plain-analog/pdks`: 6 synthetic MIT packs `mock180`–`mock28` plus zero-Magic open foundry packs `sky130A` and `gf180mcuD`, each shipping 21 core mixed-signal `stdcells/` and `verification/pex/stack.json`) with local `ngspice` simulation and `pa-verify` headless DRC/LVS/PEX (`python scripts/run_flow.py verify --kind all`). To switch to a local read-only foundry or open-source PDK and/or a remote execution cluster:
 
 1. Set `pdk.id` and uncomment `pdk.path` in `project.yaml` (or map external model/device files in your local untracked `workspace.source.jsonl`).
 2. Switch `execution.simulator`, `execution.drc`, `execution.lvs`, or `execution.pex` to `seancer` or `custom`.

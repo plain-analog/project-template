@@ -13,8 +13,11 @@ Every PlainAnalog PDK pack follows the `plain-analog-pdk/1` layout:
   SHA256SUMS                # Integrity checksums for pack verification
   frontend/{models,callbacks,symbols}/
   backend/{laylark,styles,samples}/
-  verification/{drc,lvs,pex}/
+  stdcells/                 # 21 core mixed-signal standard cells (catalog.json, cells.sp, cells.v, symbols.rnl, cells.lyk)
+  verification/{drc,lvs,pex/stack.json}
 ```
+
+PlainAnalog `v0.2.0` ships **8 full-stack PDK packs**: 6 clean-room MIT synthetic packs (`mock180`, `mock130`, `mock90`, `mock65`, `mock40`, `mock28`) plus 2 zero-Magic open foundry packs (`sky130A`, `gf180mcuD`), all verified natively via `pa-verify` (`drc`, `lvs`, and 2.5D `pex` using `verification/pex/stack.json`). Mixed-signal blocks can instantiate the 21 portable `stdcells/` (combinational gates, `DFF`/`DFFR`/`DLATCH`/`MUX2`, `TAP`/`FILL`) consistently across all 8 PDKs via `stdcells/cells.sp`, `stdcells/symbols.rnl`, and `stdcells/cells.lyk`.
 
 During **G0**, inspect the active PDK before writing any circuit or layout code:
 
@@ -41,7 +44,7 @@ One of the highest-frequency analog design bugs across simulators and PDKs is a 
 2. **Check the Laylark PCell signature**: Does `tech.nmos(w, l, nf=1, ...)` expect total width or per-finger width, and how does it annotate the `device(...)` record?
 3. **Check the LVS extraction deck**: Verify how `verification/lvs/` sums parallel fingers (`nf`) and multipliers (`m`) when comparing extracted GDS against the assembled netlist.
 4. **Enforce with assertions and LVS**:
-   - Document the verified `W / L / nf` mapping explicitly in `PROJECT_BRIEF.md`. For example, **`mock180`** (and the other MIT OpenPDK mock packs `mini`, `mock130`–`mock28`) follows the OpenPDK convention where `Tech.nch(w, l, nf)` / `Tech.pch(w, l, nf)` take **`w` = total width** (whereas `Tech.NMOS(w, l, nf)` / `Tech.PMOS(w, l, nf)` accept width per finger), and `pa-verify lvs` on `mock180` verifies flat single-finger SPICE devices (`w=... l=...`) directly against extracted gate rectangles.
+   - Document the verified `W / L / nf` mapping explicitly in `PROJECT_BRIEF.md`. For example, **`mock180`** (and the other 5 MIT OpenPDK mock packs `mock130`–`mock28`) follows the OpenPDK convention where `Tech.nch(w, l, nf)` / `Tech.pch(w, l, nf)` take **`w` = total width** (whereas `Tech.NMOS(w, l, nf)` / `Tech.PMOS(w, l, nf)` accept width per finger), and `pa-verify lvs` on `mock180` verifies flat single-finger SPICE devices (`w=... l=...`) directly against extracted gate rectangles.
    - Use Laylark `assert_param_match(...)` against the bound logical netlist (`netlist("sch")`) during **G4**, and confirm zero parameter mismatches in official LVS.
 
 ## 4. Metal-Stack & Layer Alignment Rule

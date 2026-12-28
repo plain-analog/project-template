@@ -12,7 +12,7 @@ toolchain:
 
 pdk:
   id: mock180
-  # placeholder | release — placeholder PDKs (mini, mock180..mock28) mount with
+  # placeholder | release — placeholder PDKs (mock180..mock28) mount with
   # Laylark root maturity="placeholder" and do not force --production.
   maturity: placeholder
   # Optional read-only path to an external local PDK pack conforming to
@@ -28,8 +28,8 @@ pdk:
     sweep: [-40, 27, 125]
 
 execution:
-  # Supported backends: ngspice | pa-verify | magic | netgen | seancer | custom
-  # (legacy `klayout` also remains accepted for backwards compatibility)
+  # Supported backends: ngspice | pa-verify | seancer | custom
+  # (legacy `klayout`, `magic`, and `netgen` also remain accepted for compatibility)
   simulator:
     backend: ngspice
     command: ngspice
@@ -43,8 +43,9 @@ execution:
     command: pa-verify
     flags: []
   pex:
-    backend: custom
-    command: ""
+    backend: pa-verify
+    command: pa-verify
+    mode: rc
     flags: []
 
 # Example configuration for an external read-only PDK and remote Seancer backend:

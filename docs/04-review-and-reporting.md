@@ -28,7 +28,8 @@ Run audits in a fresh read-only subagent with zero editing privileges. Check eve
 - [ ] Layouts are authored in Laylark 0.2 (`.lyk`) and sealed as `lay` objects.
 - [ ] `laylark build --config eval-config.json --out-dir out --check --check-level full --fail-on violation,unchecked --json` and offline `laylark assert` pass with `completed: true`, `0` violations, `0` unchecked, and `0` skipped subcell assertions.
 - [ ] Every `waiver(...)` has a clear reason, narrow `region`/`path`, and bounded `max_hits`, with zero unused or overflow waivers.
-- [ ] Physical DRC and LVS signoff reports (`pa-verify` or configured Calibre/Magic/Netgen runner) exist and show `0` errors/mismatches against the assembled `ckt` netlist.
+- [ ] Physical DRC and LVS signoff reports (`pa-verify` or configured remote Calibre runner) exist and show `0` errors/mismatches against the assembled `ckt` netlist.
+- [ ] For **G5**, post-layout RC extraction (`pa-verify pex` or remote `layout.calibre-pex@1`) completed cleanly and pre- vs post-sim deltas were audited with `toa --json evd compare`.
 
 ### E. Evidence Reproducibility & Public/NDA Safety (`G2+`, `G5`)
 - [ ] Every reported metric traces to a sealed `evd_<40-hex>` with relative `environment.simulator.command`.
@@ -90,7 +91,8 @@ Save completed reports under `reports/<gate>-<block>-signoff.md`:
 - **TOA Verify:** `toa --offline --no-workspace verify --types --json` -> `ok: true`, `errors: 0`
 - **RNL Check:** `rnl check` -> `0 errors, 0 violations, 0 warnings`
 - **Laylark Full Check & Offline Assert (G4+):** `satisfied: <N>, violation: 0, unchecked: 0, waived: <W>, skipped_subcell_assertions: 0`
-- **Official DRC / LVS (G4+):** `<PASS / tool & deck identifier>`
+- **Physical DRC / LVS (`G4+`):** `<PASS / pa-verify or remote runner & deck identifier>`
+- **Post-Layout PEX (`G5`):** `<pa-verify pex mode=rc or remote PEX summary: C_total, caps, resistors>`
 - **Pre vs Post Regression (`toa evd compare`, G5):** `<summary>`
 
 ## Waivers, Triage Summary, and Open Risks
