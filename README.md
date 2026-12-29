@@ -62,6 +62,14 @@ By default, `project.yaml` targets the clean-room MIT **`mock180`** reference PD
 2. Switch `execution.simulator`, `execution.drc`, `execution.lvs`, or `execution.pex` to `seancer` or `custom`.
 3. Never commit external PDK files, private server addresses, credentials, `workspace.source.jsonl`, `toa-run.json`, or `eval-config.json` into Git. See [docs/00-toolchain-and-setup.md](docs/00-toolchain-and-setup.md) and [docs/01-pdk-and-devices.md](docs/01-pdk-and-devices.md).
 
+## Upgrading Toolchain & Syncing Template Scripts
+
+- **Toolchain version compatibility**: `project.yaml -> toolchain` (`toa`, `rnl`, `laylark`) records your project's tested baseline and is informational—`scripts/check_project.py` does not fail on compatible minor/patch tool upgrades (for example `toa 0.3.1` -> `0.3.2`). Update those fields only when intentionally adopting a new baseline.
+- **Syncing scripts into an existing project**: When upgrading an older project to a newer `project-template` revision, copy only the self-contained `scripts/check_project.py` and `scripts/run_flow.py` (optionally `scripts/test_project_scripts.py`), leaving your `project.yaml`, `AGENTS.md`, `toa-lib/`, and `docs/` intact. Add any new optional `project.yaml` keys only if you need those features, then verify with:
+  ```sh
+  python -B scripts/check_project.py --json
+  ```
+
 ## License
 
 - Code, scripts, configuration templates, and the `examples/ota-5t-mock/` reference design are licensed under the [MIT License](LICENSE).

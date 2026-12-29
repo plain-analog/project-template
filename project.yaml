@@ -3,6 +3,7 @@ name: my-analog-project
 title: Analog IC Design Project
 version: "0.1.0"
 
+# Tested baseline versions (informational; compatible minor/patch upgrades do not fail check_project.py).
 toolchain:
   toa: "0.3.1"
   rnl: "0.7.0"
