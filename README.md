@@ -53,6 +53,7 @@ A plain-text, AI-native analog and mixed-signal (AMS) IC project template built 
    - Edit `project.yaml`, `PROJECT_BRIEF.md`, and `specs/targets.yaml`.
    - Start at gate `G0` in `STATE.yaml` and point your AI coding agent at `AGENTS.md`.
    - When adding your first TOA object under `toa-lib/`, remove `toa-lib/.gitkeep`. Never place dotfiles inside any TOA object directory.
+   - `scripts/run_flow.py sim` writes `toa-run.json` under `runs/<run_id>/assemble`; when creating evidence from the repository root, pass `-w toa-lib` (for example, `toa evd new runs/<run_id>/assemble -w toa-lib -o toa-lib`) to avoid `W_EVD_TEST`.
 
 ## Mounting an External PDK or Remote Backend
 

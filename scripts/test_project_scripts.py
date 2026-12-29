@@ -1556,6 +1556,167 @@ class TestRunFlow(unittest.TestCase):
             self.assertIn(f"pdk={(pdk_a / 'backend' / 'laylark').resolve()}", asm_cmd)
             self.assertFalse(any(tok.startswith("native=") for tok in asm_cmd))
 
+    def test_ngspice_auto_sets_spice_scripts_from_prefix(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-spinit-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            root.mkdir()
+            prefix_dir = tmp / "pa_prefix"
+            scripts_dir = prefix_dir / "share" / "ngspice" / "scripts"
+            scripts_dir.mkdir(parents=True)
+            _write_lf(scripts_dir / "spinit", "* mock spinit\n")
+
+            seen_log = tmp / "seen_spice_scripts.jsonl"
+            mock_ng_py = tmp / "mock_ngspice.py"
+            _write_lf(
+                mock_ng_py,
+                "\n".join(
+                    [
+                        "import json, os, sys",
+                        f"with open({str(seen_log)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps({'SPICE_SCRIPTS': os.environ.get('SPICE_SCRIPTS')}) + '\\n')",
+                        "sys.exit(0)",
+                    ]
+                )
+                + "\n",
+            )
+            mock_toa_py = tmp / "mock_toa.py"
+            _write_lf(
+                mock_toa_py,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        "out_dir = Path(args[args.index('-o') + 1])",
+                        "out_dir.mkdir(parents=True, exist_ok=True)",
+                        "(out_dir / 'top.cir').write_text('* top\\n.end\\n', encoding='utf-8')",
+                        "run_json = {'top': 'top.cir', 'simulator': {'results': 'results'}}",
+                        "(out_dir / 'toa-run.json').write_text(json.dumps(run_json), encoding='utf-8')",
+                        "print(json.dumps({'kind': 'result', 'ok': True}))",
+                    ]
+                )
+                + "\n",
+            )
+            ng_shim = _make_shim(prefix_dir / "bin", "ngspice", mock_ng_py)
+            toa_shim = _make_shim(prefix_dir / "bin", "toa", mock_toa_py)
+
+            _write_lf(
+                root / "project.yaml",
+                "\n".join(
+                    [
+                        "schema: plain-analog-project/1",
+                        "name: spinit-test",
+                        "title: Spinit Test",
+                        "toolchain: {toa: '0.3.1', rnl: '0.7.0', laylark: '0.2'}",
+                        "pdk: {id: mock180, maturity: placeholder, path: ''}",
+                        "execution:",
+                        "  simulator: {backend: ngspice, command: ngspice, flags: ['-b']}",
+                        "  drc: {backend: pa-verify, command: pa-verify}",
+                        "  lvs: {backend: pa-verify, command: pa-verify}",
+                        "  pex: {backend: pa-verify, command: pa-verify, mode: rc}",
+                        "paths: {runs: runs}",
+                    ]
+                )
+                + "\n",
+            )
+
+            # 1. Auto-populates SPICE_SCRIPTS from --prefix when unset
+            env_clean = dict(os.environ)
+            env_clean.pop("SPICE_SCRIPTS", None)
+            p1 = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--prefix",
+                    str(prefix_dir),
+                    "--json",
+                    "sim",
+                    "--tpl",
+                    "tpl_draft-sp1",
+                    "--run-id",
+                    "ut-spinit-1",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_clean,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+
+            # 2. Auto-populates SPICE_SCRIPTS via ngspice executable parent.parent when --prefix is omitted
+            _write_lf(
+                root / "project.yaml",
+                "\n".join(
+                    [
+                        "schema: plain-analog-project/1",
+                        "name: spinit-test",
+                        "title: Spinit Test",
+                        "toolchain: {toa: '0.3.1', rnl: '0.7.0', laylark: '0.2'}",
+                        "pdk: {id: mock180, maturity: placeholder, path: ''}",
+                        "execution:",
+                        f"  simulator: {{backend: ngspice, command: {ng_shim.as_posix()}, flags: ['-b']}}",
+                        "  drc: {backend: pa-verify, command: pa-verify}",
+                        "  lvs: {backend: pa-verify, command: pa-verify}",
+                        "  pex: {backend: pa-verify, command: pa-verify, mode: rc}",
+                        "paths: {runs: runs}",
+                    ]
+                )
+                + "\n",
+            )
+            p2 = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--toa",
+                    str(toa_shim),
+                    "--json",
+                    "sim",
+                    "--tpl",
+                    "tpl_draft-sp2",
+                    "--run-id",
+                    "ut-spinit-2",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_clean,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+
+            # 3. Preserves explicit SPICE_SCRIPTS when already set in environment
+            explicit_scripts = str((tmp / "custom_spice_scripts").resolve())
+            env_explicit = dict(env_clean)
+            env_explicit["SPICE_SCRIPTS"] = explicit_scripts
+            p3 = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--prefix",
+                    str(prefix_dir),
+                    "--json",
+                    "sim",
+                    "--tpl",
+                    "tpl_draft-sp3",
+                    "--run-id",
+                    "ut-spinit-3",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_explicit,
+            )
+            self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
+
+            records = [json.loads(ln)["SPICE_SCRIPTS"] for ln in seen_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(records, [str(scripts_dir.resolve()), str(scripts_dir.resolve()), explicit_scripts])
+
 
 if __name__ == "__main__":
     unittest.main()

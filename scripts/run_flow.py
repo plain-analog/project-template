@@ -1582,6 +1582,21 @@ def _parse_json_maybe(text: str) -> Any:
         return None
 
 
+def _resolve_ngspice_scripts_dir(ng_bin: str, prefix: str | None) -> Path | None:
+    """Locate `<prefix>/share/ngspice/scripts` containing `spinit` when running ngspice from a prefix."""
+    candidates: list[Path] = []
+    if prefix:
+        candidates.append(Path(prefix).expanduser().resolve() / "share" / "ngspice" / "scripts")
+    try:
+        candidates.append(Path(ng_bin).resolve().parent.parent / "share" / "ngspice" / "scripts")
+    except OSError:
+        pass
+    for cand in candidates:
+        if (cand / "spinit").is_file():
+            return cand
+    return None
+
+
 def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefix: str | None) -> dict[str, Any]:
     toa_bin = find_tool("toa", args.toa, prefix)
     if not toa_bin:
@@ -1675,7 +1690,12 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
         flags = list(sim_cfg.get("flags") or ["-b"])
         raw_out = results_dir / "sim.raw"
         sim_cmd = [ng_bin, *flags, "-r", str(raw_out), str(top_netlist)]
-        res = run_cmd(sim_cmd, cwd=sim_dir, dry_run=False)
+        ng_env: dict[str, str] | None = None
+        if not os.environ.get("SPICE_SCRIPTS"):
+            scripts_dir = _resolve_ngspice_scripts_dir(ng_bin, prefix)
+            if scripts_dir is not None:
+                ng_env = {"SPICE_SCRIPTS": str(scripts_dir)}
+        res = run_cmd(sim_cmd, cwd=sim_dir, dry_run=False, env=ng_env)
         (results_dir / "ngspice.stdout.log").write_text(res["stdout"], encoding="utf-8")
         (results_dir / "ngspice.stderr.log").write_text(res["stderr"], encoding="utf-8")
         steps.append({"step": "ngspice", "returncode": res["returncode"], "cmd": sim_cmd})
