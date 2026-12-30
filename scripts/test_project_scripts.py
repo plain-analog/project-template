@@ -1622,9 +1622,10 @@ class TestRunFlow(unittest.TestCase):
                 + "\n",
             )
 
-            # 1. Auto-populates SPICE_SCRIPTS from --prefix when unset
+            # 1. Auto-populates SPICE_SCRIPTS from --prefix when unset (isolate from parent PLAIN_ANALOG_HOME)
             env_clean = dict(os.environ)
-            env_clean.pop("SPICE_SCRIPTS", None)
+            for k in ("SPICE_SCRIPTS", "PLAIN_ANALOG_HOME", "PLAIN_ANALOG_PRIVATE_PDK_HOME"):
+                env_clean.pop(k, None)
             p1 = subprocess.run(
                 [
                     sys.executable,
@@ -1796,7 +1797,8 @@ class TestRunFlow(unittest.TestCase):
             )
 
             env_clean = dict(os.environ)
-            env_clean.pop("SPICE_SCRIPTS", None)
+            for k in ("SPICE_SCRIPTS", "PLAIN_ANALOG_HOME", "PLAIN_ANALOG_PRIVATE_PDK_HOME"):
+                env_clean.pop(k, None)
             p = subprocess.run(
                 [
                     sys.executable,
@@ -1829,6 +1831,70 @@ class TestRunFlow(unittest.TestCase):
             self.assertIn("set ngbehavior=hsa", merged_txt)
             # PDK overrides must appear after prefix lines
             self.assertLess(merged_txt.index("codemodel"), merged_txt.index("set ngbehavior=hsa"))
+
+            # Activated env.ps1/env.sh case: SPICE_SCRIPTS already points to <prefix>/share/ngspice/scripts
+            # Must STILL merge prefix + PDK spinit so PDK directives (set ngbehavior=hsa) are never dropped!
+            env_activated = dict(env_clean)
+            env_activated["PLAIN_ANALOG_HOME"] = str(prefix_dir)
+            env_activated["SPICE_SCRIPTS"] = str((prefix_dir / "share" / "ngspice" / "scripts").resolve())
+            p_act = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--pdk",
+                    str(pdk_dir),
+                    "--json",
+                    "sim",
+                    "--tpl",
+                    "tpl_draft-merge-act",
+                    "--run-id",
+                    "ut-spmerge-activated",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_activated,
+            )
+            self.assertEqual(p_act.returncode, 0, p_act.stdout + p_act.stderr)
+            out_act = json.loads(p_act.stdout)
+            rec_act = json.loads(seen_log.read_text(encoding="utf-8").splitlines()[1])
+            expected_merged_act = (Path(out_act["run_dir"]) / "assemble" / ".ngspice_scripts").resolve()
+            self.assertEqual(Path(rec_act["SPICE_SCRIPTS"]).resolve(), expected_merged_act)
+            self.assertIn(f"codemodel {cm_file.resolve().as_posix()}", rec_act["content"])
+            self.assertIn("set ngbehavior=hsa", rec_act["content"])
+
+            # Custom non-prefix SPICE_SCRIPTS override must remain untouched even when PDK spinit exists
+            custom_user_scripts = tmp / "user_custom_scripts"
+            _write_lf(custom_user_scripts / "spinit", "* user custom spinit\n")
+            env_custom = dict(env_clean)
+            env_custom["PLAIN_ANALOG_HOME"] = str(prefix_dir)
+            env_custom["SPICE_SCRIPTS"] = str(custom_user_scripts.resolve())
+            p_cust = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--pdk",
+                    str(pdk_dir),
+                    "--json",
+                    "sim",
+                    "--tpl",
+                    "tpl_draft-merge-cust",
+                    "--run-id",
+                    "ut-spmerge-custom",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_custom,
+            )
+            self.assertEqual(p_cust.returncode, 0, p_cust.stdout + p_cust.stderr)
+            rec_cust = json.loads(seen_log.read_text(encoding="utf-8").splitlines()[2])
+            self.assertEqual(Path(rec_cust["SPICE_SCRIPTS"]).resolve(), custom_user_scripts.resolve())
+            self.assertEqual(rec_cust["content"], "* user custom spinit\n")
 
             # Also verify pdk.json capabilities.models.spinit discovery when no prefix spinit exists
             pdk_custom = tmp / "pdk_custom_spinit"

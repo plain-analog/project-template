@@ -1725,16 +1725,45 @@ def _resolve_spinit_lines(spinit_path: Path, ng_bin: str | None = None) -> list[
     return out
 
 
+def _same_path(a: Path, b: Path) -> bool:
+    try:
+        return os.path.normcase(str(a.resolve())) == os.path.normcase(str(b.resolve()))
+    except OSError:
+        return os.path.normcase(str(a)) == os.path.normcase(str(b))
+
+
 def _prepare_ngspice_scripts_dir(
-    ng_bin: str, prefix: str | None, pdk_dir: Path | None, sim_dir: Path
+    ng_bin: str,
+    prefix: str | None,
+    pdk_dir: Path | None,
+    sim_dir: Path,
+    *,
+    existing_spice_scripts: str | None = None,
 ) -> Path | None:
-    """Resolve `SPICE_SCRIPTS`, merging prefix `spinit` + PDK `spinit` when both exist."""
+    """Resolve `SPICE_SCRIPTS`, merging prefix `spinit` + PDK `spinit` when applicable.
+
+    - If `existing_spice_scripts` is unset: merges prefix + PDK `spinit` (or returns whichever exists).
+    - If `existing_spice_scripts` matches the active prefix's `share/ngspice/scripts` (e.g. exported by
+      `env.ps1`/`env.sh`) and a PDK `spinit` exists: merges both into `<sim_dir>/.ngspice_scripts/spinit`.
+    - If `existing_spice_scripts` points to any other custom directory: returns `None` to preserve it.
+    """
     prefix_dir = _resolve_ngspice_scripts_dir(ng_bin, prefix)
-    prefix_spinit = (prefix_dir / "spinit").resolve() if prefix_dir else None
     pdk_spinit = _resolve_pdk_spinit(pdk_dir)
 
+    existing_raw = (existing_spice_scripts or "").strip()
+    if existing_raw:
+        existing_path = Path(existing_raw).expanduser()
+        if prefix_dir is None or not _same_path(existing_path, prefix_dir):
+            return None
+        if not pdk_spinit:
+            return None
+        cand_existing_spinit = (existing_path / "spinit").resolve()
+        prefix_spinit = cand_existing_spinit if cand_existing_spinit.is_file() else (prefix_dir / "spinit").resolve()
+    else:
+        prefix_spinit = (prefix_dir / "spinit").resolve() if prefix_dir else None
+
     if prefix_spinit and pdk_spinit:
-        if prefix_spinit == pdk_spinit:
+        if _same_path(prefix_spinit, pdk_spinit):
             return prefix_dir
         merged_dir = sim_dir / ".ngspice_scripts"
         merged_dir.mkdir(parents=True, exist_ok=True)
@@ -1846,10 +1875,15 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
         raw_out = results_dir / "sim.raw"
         sim_cmd = [ng_bin, *flags, "-r", str(raw_out), str(top_netlist)]
         ng_env: dict[str, str] | None = None
-        if not os.environ.get("SPICE_SCRIPTS"):
-            scripts_dir = _prepare_ngspice_scripts_dir(ng_bin, prefix, pdk_dir, sim_dir)
-            if scripts_dir is not None:
-                ng_env = {"SPICE_SCRIPTS": str(scripts_dir)}
+        scripts_dir = _prepare_ngspice_scripts_dir(
+            ng_bin,
+            prefix,
+            pdk_dir,
+            sim_dir,
+            existing_spice_scripts=os.environ.get("SPICE_SCRIPTS"),
+        )
+        if scripts_dir is not None:
+            ng_env = {"SPICE_SCRIPTS": str(scripts_dir)}
         res = run_cmd(sim_cmd, cwd=sim_dir, dry_run=False, env=ng_env)
         (results_dir / "ngspice.stdout.log").write_text(res["stdout"], encoding="utf-8")
         (results_dir / "ngspice.stderr.log").write_text(res["stderr"], encoding="utf-8")
