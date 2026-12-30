@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -1716,6 +1717,430 @@ class TestRunFlow(unittest.TestCase):
 
             records = [json.loads(ln)["SPICE_SCRIPTS"] for ln in seen_log.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(records, [str(scripts_dir.resolve()), str(scripts_dir.resolve()), explicit_scripts])
+
+    def test_ngspice_merges_prefix_and_pdk_spinit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-spmerge-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            root.mkdir()
+            prefix_dir = tmp / "pa_prefix"
+            (prefix_dir / "share" / "ngspice" / "scripts").mkdir(parents=True)
+            cm_file = prefix_dir / "lib" / "ngspice" / "digital.cm"
+            cm_file.parent.mkdir(parents=True)
+            cm_file.write_bytes(b"CM")
+            _write_lf(
+                prefix_dir / "share" / "ngspice" / "scripts" / "spinit",
+                "* prefix spinit\ncodemodel ../lib/ngspice/digital.cm\n",
+            )
+
+            pdk_dir = tmp / "open_pdk"
+            pdk_spinit = pdk_dir / "frontend" / "models" / "libs.tech" / "combined" / "spinit"
+            _write_lf(pdk_spinit, "* PDK spinit\nset ngbehavior=hsa\nset ng_nomodcheck\n")
+
+            seen_log = tmp / "seen_spinit.jsonl"
+            mock_ng_py = tmp / "mock_ngspice_merge.py"
+            _write_lf(
+                mock_ng_py,
+                "\n".join(
+                    [
+                        "import json, os, sys",
+                        "from pathlib import Path",
+                        "sd = os.environ.get('SPICE_SCRIPTS')",
+                        "content = (Path(sd) / 'spinit').read_text(encoding='utf-8') if sd and (Path(sd) / 'spinit').is_file() else None",
+                        f"with open({str(seen_log)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps({'SPICE_SCRIPTS': sd, 'content': content}) + '\\n')",
+                        "sys.exit(0)",
+                    ]
+                )
+                + "\n",
+            )
+            mock_toa_py = tmp / "mock_toa_merge.py"
+            _write_lf(
+                mock_toa_py,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        "out_dir = Path(args[args.index('-o') + 1])",
+                        "out_dir.mkdir(parents=True, exist_ok=True)",
+                        "(out_dir / 'top.cir').write_text('* top\\n.end\\n', encoding='utf-8')",
+                        "run_json = {'top': 'top.cir', 'simulator': {'results': 'results'}}",
+                        "(out_dir / 'toa-run.json').write_text(json.dumps(run_json), encoding='utf-8')",
+                        "print(json.dumps({'kind': 'result', 'ok': True}))",
+                    ]
+                )
+                + "\n",
+            )
+            _make_shim(prefix_dir / "bin", "ngspice", mock_ng_py)
+            _make_shim(prefix_dir / "bin", "toa", mock_toa_py)
+
+            _write_lf(
+                root / "project.yaml",
+                "\n".join(
+                    [
+                        "schema: plain-analog-project/1",
+                        "name: spmerge-test",
+                        "title: Spinit Merge Test",
+                        "toolchain: {toa: '0.3.1', rnl: '0.7.0', laylark: '0.2'}",
+                        "pdk: {id: open-pdk, maturity: release, path: ''}",
+                        "execution:",
+                        "  simulator: {backend: ngspice, command: ngspice, flags: ['-b']}",
+                        "  drc: {backend: pa-verify, command: pa-verify}",
+                        "  lvs: {backend: pa-verify, command: pa-verify}",
+                        "  pex: {backend: pa-verify, command: pa-verify, mode: rc}",
+                        "paths: {runs: runs}",
+                    ]
+                )
+                + "\n",
+            )
+
+            env_clean = dict(os.environ)
+            env_clean.pop("SPICE_SCRIPTS", None)
+            p = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--prefix",
+                    str(prefix_dir),
+                    "--pdk",
+                    str(pdk_dir),
+                    "--json",
+                    "sim",
+                    "--tpl",
+                    "tpl_draft-merge",
+                    "--run-id",
+                    "ut-spmerge-1",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_clean,
+            )
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            out = json.loads(p.stdout)
+            rec = json.loads(seen_log.read_text(encoding="utf-8").splitlines()[0])
+            expected_merged = (Path(out["run_dir"]) / "assemble" / ".ngspice_scripts").resolve()
+            self.assertEqual(Path(rec["SPICE_SCRIPTS"]).resolve(), expected_merged)
+            merged_txt = rec["content"]
+            self.assertIn(f"codemodel {cm_file.resolve().as_posix()}", merged_txt)
+            self.assertIn("set ngbehavior=hsa", merged_txt)
+            # PDK overrides must appear after prefix lines
+            self.assertLess(merged_txt.index("codemodel"), merged_txt.index("set ngbehavior=hsa"))
+
+            # Also verify pdk.json capabilities.models.spinit discovery when no prefix spinit exists
+            pdk_custom = tmp / "pdk_custom_spinit"
+            custom_sp = pdk_custom / "custom_ng" / "spinit"
+            _write_lf(custom_sp, "set ngbehavior=hsa\n")
+            _write_lf(
+                pdk_custom / "pdk.json",
+                json.dumps({"schema": "plain-analog-pdk/1", "capabilities": {"models": {"spinit": "custom_ng/spinit"}}})
+                + "\n",
+            )
+            self.assertEqual(run_flow._resolve_pdk_spinit(pdk_custom), custom_sp.resolve())
+            only_pdk = run_flow._prepare_ngspice_scripts_dir(str(tmp / "no_prefix_ng"), None, pdk_custom, tmp / "sim_x")
+            self.assertEqual(only_pdk, custom_sp.parent.resolve())
+
+    def test_verify_pex_device_map_tar_extract_and_continue_on_drc_fail(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-f017-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            root.mkdir()
+            gds = tmp / "blk.gds"
+            gds.write_bytes(b"GDS")
+            sch = tmp / "blk.cdl"
+            _write_lf(sch, ".SUBCKT blk d g s b\nXM1 d g s b / nmos_macro w=4u l=0.5u\n.ENDS blk\n")
+            dmap = tmp / "device_map.json"
+            _write_lf(
+                dmap,
+                json.dumps(
+                    {
+                        "schema": "plain-analog-lvs-device-map/1",
+                        "mappings": {
+                            "nmos_macro": {"prefix": "M", "lvs_device": "nmos_lvs", "terminals": 4}
+                        },
+                    }
+                )
+                + "\n",
+            )
+
+            cmd_log = tmp / "seancer_f017.jsonl"
+            mock_seancer_py = tmp / "mock_seancer_f017.py"
+            _write_lf(
+                mock_seancer_py,
+                "\n".join(
+                    [
+                        "import io, json, sys, tarfile",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        f"with open({str(cmd_log)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps(args) + '\\n')",
+                        "if 'result' in args:",
+                        "    out_dir = Path(args[args.index('-o') + 1])",
+                        "    out_dir.mkdir(parents=True, exist_ok=True)",
+                        "    handle = args[args.index('result') + 1]",
+                        "    if handle == 'h-pex':",
+                        "        with tarfile.open(out_dir / 'pex.tar.gz', 'w:gz') as tf:",
+                        "            for name, body in (('blk.pex.netlist', b'.subckt blk d g s b\\n.ends\\n'), ('blk.pex.netlist.pxi', b'c1 d s 1f\\n')):",
+                        "                ti = tarfile.TarInfo(name=name)",
+                        "                ti.size = len(body)",
+                        "                tf.addfile(ti, io.BytesIO(body))",
+                        "    print(json.dumps({'ok': True, 'outputs': {'archive': 'pex.tar.gz'}}))",
+                        "    sys.exit(0)",
+                        "if 'layout.calibre-drc@1' in args:",
+                        "    print(json.dumps({'ok': True, 'handle': 'h-drc', 'state': 'succeeded', 'verdict': 'fail'}))",
+                        "    sys.exit(0)",
+                        "if 'layout.calibre-lvs@1' in args:",
+                        "    print(json.dumps({'ok': True, 'handle': 'h-lvs', 'state': 'succeeded', 'verdict': 'pass'}))",
+                        "    sys.exit(0)",
+                        "if 'layout.calibre-pex@1' in args:",
+                        "    print(json.dumps({'ok': True, 'handle': 'h-pex', 'state': 'succeeded', 'verdict': 'pass'}))",
+                        "    sys.exit(0)",
+                        "print(json.dumps({'ok': True}))",
+                    ]
+                )
+                + "\n",
+            )
+            seancer_shim = _make_shim(tmp / "bin", "seancer", mock_seancer_py)
+
+            _write_lf(
+                root / "project.yaml",
+                "\n".join(
+                    [
+                        "schema: plain-analog-project/1",
+                        "name: f017-test",
+                        "title: F017 Test",
+                        "toolchain: {toa: '0.3.1', rnl: '0.7.0', laylark: '0.2'}",
+                        "pdk: {id: ext-pdk, maturity: release, path: ''}",
+                        "execution:",
+                        "  simulator: {backend: ngspice, command: ngspice}",
+                        f"  drc: {{backend: seancer, command: {seancer_shim.as_posix()}, job_type: layout.calibre-drc@1}}",
+                        f"  lvs: {{backend: seancer, command: {seancer_shim.as_posix()}, job_type: layout.calibre-lvs@1, format: cdl}}",
+                        f"  pex: {{backend: seancer, command: {seancer_shim.as_posix()}, job_type: layout.calibre-pex@1, mode: batch, extract: rcc}}",
+                        "paths: {runs: runs}",
+                    ]
+                )
+                + "\n",
+            )
+
+            # 1. --kind pex applies device_map.json and safely extracts pex.tar.gz
+            p_pex = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--json",
+                    "verify",
+                    "--kind",
+                    "pex",
+                    "--gds",
+                    str(gds),
+                    "--schematic",
+                    str(sch),
+                    "--device-map",
+                    str(dmap),
+                    "--top",
+                    "blk",
+                    "--submit",
+                    "--skip-usage-check",
+                    "--run-id",
+                    "ut-f017-pex",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_pex.returncode, 0, p_pex.stdout + p_pex.stderr)
+            out_pex = json.loads(p_pex.stdout)
+            self.assertEqual(out_pex["status"], "verified")
+            self.assertEqual(out_pex["pex"]["device_map"]["rewritten_instances"], 1)
+            self.assertEqual(sorted(out_pex["pex"]["extracted_pex"]), ["blk.pex.netlist", "blk.pex.netlist.pxi"])
+            mapped_cdl = Path(out_pex["pex"]["device_map"]["output"])
+            self.assertIn("M1 d g s b nmos_lvs w=4u l=0.5u", mapped_cdl.read_text(encoding="utf-8"))
+            logged_pex = [json.loads(ln) for ln in cmd_log.read_text(encoding="utf-8").splitlines()]
+            pex_run_cmd = next(c for c in logged_pex if "layout.calibre-pex@1" in c)
+            self.assertIn(f"schematic={mapped_cdl}", pex_run_cmd)
+            self.assertTrue((Path(out_pex["pex"]["extracted_pex_dir"]) / "blk.pex.netlist").is_file())
+
+            # 2. Default --kind all stops after DRC failure (lvs and pex remain None)
+            p_stop = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--json",
+                    "verify",
+                    "--kind",
+                    "all",
+                    "--gds",
+                    str(gds),
+                    "--schematic",
+                    str(sch),
+                    "--device-map",
+                    str(dmap),
+                    "--top",
+                    "blk",
+                    "--submit",
+                    "--skip-usage-check",
+                    "--run-id",
+                    "ut-f017-stop",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_stop.returncode, 1, p_stop.stdout + p_stop.stderr)
+            out_stop = json.loads(p_stop.stdout)
+            self.assertEqual(out_stop["drc"]["status"], "failed")
+            self.assertIsNone(out_stop["lvs"])
+            self.assertIsNone(out_stop["pex"])
+
+            # 3. --continue-on-drc-fail runs LVS + PEX with mapped CDL while preserving DRC failure overall
+            p_cont = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--json",
+                    "verify",
+                    "--kind",
+                    "all",
+                    "--gds",
+                    str(gds),
+                    "--schematic",
+                    str(sch),
+                    "--device-map",
+                    str(dmap),
+                    "--top",
+                    "blk",
+                    "--submit",
+                    "--skip-usage-check",
+                    "--continue-on-drc-fail",
+                    "--run-id",
+                    "ut-f017-cont",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_cont.returncode, 1, p_cont.stdout + p_cont.stderr)
+            out_cont = json.loads(p_cont.stdout)
+            self.assertTrue(out_cont.get("continue_on_drc_fail"))
+            self.assertEqual(out_cont["status"], "failed")
+            self.assertFalse(out_cont["ok"])
+            self.assertEqual(out_cont["drc"]["status"], "failed")
+            self.assertEqual(out_cont["lvs"]["status"], "verified")
+            self.assertEqual(out_cont["pex"]["status"], "verified")
+            self.assertEqual(sorted(out_cont["pex"]["extracted_pex"]), ["blk.pex.netlist", "blk.pex.netlist.pxi"])
+
+            # 4. Path traversal guard on pex.tar.gz
+            bad_tar = tmp / "evil_pex.tar.gz"
+            with tarfile.open(bad_tar, "w:gz") as tf:
+                ti = tarfile.TarInfo(name="../escape.sp")
+                body = b"bad"
+                ti.size = len(body)
+                tf.addfile(ti, io.BytesIO(body))
+            with self.assertRaises(ValueError):
+                run_flow._safe_extract_tar_gz(bad_tar, tmp / "extract_dest")
+
+    def test_device_map_product_and_perimeter_transforms(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-prodperim-") as td:
+            tmp = Path(td)
+            src_cdl = tmp / "devs.cdl"
+            _write_lf(
+                src_cdl,
+                "\n".join(
+                    [
+                        "* product and perimeter param_transforms tests",
+                        ".SUBCKT top a b c d vss",
+                        "XC1 a b / cap_si w=2u l=10u",
+                        "XC2 b c / cap_um w=2 l=10",
+                        "XD1 c vss / dio_inputs w=2 l=5 m=3",
+                        "XC3 d vss / cap_keep w=2u l=10u A=99p P=88u",
+                        "XC4 a vss / cap_missing w=2u",
+                        ".ENDS top",
+                    ]
+                )
+                + "\n",
+            )
+            dmap = tmp / "device_map.json"
+            _write_lf(
+                dmap,
+                json.dumps(
+                    {
+                        "schema": "plain-analog-lvs-device-map/1",
+                        "mappings": {
+                            "cap_si": {
+                                "prefix": "C",
+                                "lvs_device": "mim_lvs",
+                                "terminals": 2,
+                                "drop_params": ["w", "l"],
+                                "param_transforms": [
+                                    {"op": "product", "out": "A", "a": "w", "b": "l", "scale": 1.0, "unit": "p"},
+                                    {"op": "perimeter", "out": "P", "a": "w", "b": "l", "scale": 1.0, "unit": "u"},
+                                ],
+                            },
+                            "cap_um": {
+                                "prefix": "C",
+                                "lvs_device": "mim_lvs",
+                                "terminals": 2,
+                                "param_transforms": [
+                                    {"op": "product", "out": "A", "a": "w", "b": "l", "scale": 1e-12},
+                                    {"op": "perimeter", "out": "P", "inputs": ["w", "l"], "scale": 1e-6},
+                                ],
+                            },
+                            "dio_inputs": {
+                                "prefix": "D",
+                                "lvs_device": "ndio_lvs",
+                                "terminals": 2,
+                                "param_transforms": [
+                                    {"op": "product", "out": "A", "inputs": ["w", "l", "m"], "scale": 1e-12},
+                                    {"op": "perimeter", "out": "P", "a": "w", "b": "l", "scale": 1e-6},
+                                ],
+                            },
+                            "cap_keep": {
+                                "prefix": "C",
+                                "lvs_device": "mim_lvs",
+                                "terminals": 2,
+                                "param_transforms": [
+                                    {"op": "product", "out": "A", "a": "w", "b": "l", "scale": 1.0, "overwrite": False},
+                                    {"op": "perimeter", "out": "P", "a": "w", "b": "l", "scale": 1.0, "unit": "u", "overwrite": True},
+                                ],
+                            },
+                            "cap_missing": {
+                                "prefix": "C",
+                                "lvs_device": "mim_lvs",
+                                "terminals": 2,
+                                "param_transforms": [
+                                    {"op": "product", "out": "A", "a": "w", "b": "l", "scale": 1.0},
+                                    {"op": "perimeter", "out": "P", "a": "w", "b": "l", "scale": 1.0},
+                                ],
+                            },
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            out_cdl = tmp / "devs_mapped.cdl"
+            res = run_flow._apply_lvs_device_map(src_cdl, dmap, out_cdl, lvs_format="cdl")
+            self.assertEqual(res["rewritten_instances"], 5)
+            lines = out_cdl.read_text(encoding="utf-8").splitlines()
+            # 2u * 10u = 20p; 2*(2u+10u) = 24u (evaluated before drop_params)
+            self.assertIn("C1 a b mim_lvs A=20p P=24u", lines)
+            # Bare um values converted via scale=1e-12 (area m^2) and scale=1e-6 (perimeter m)
+            self.assertIn("C2 b c mim_lvs w=2 l=10 A=2e-11 P=2.4e-05", lines)
+            # N-operand product via inputs=[w, l, m]: 2 * 5 * 3 * 1e-12 = 3e-11; perimeter 2*(2+5)*1e-6 = 1.4e-05
+            self.assertIn("D1 c vss ndio_lvs w=2 l=5 m=3 A=3e-11 P=1.4e-05", lines)
+            # overwrite=False preserves A=99p, overwrite=True replaces P=88u with P=24u
+            self.assertIn("C3 d vss mim_lvs w=2u l=10u A=99p P=24u", lines)
+            # Missing operand 'l' safely skipped without error
+            self.assertIn("C4 a vss mim_lvs w=2u", lines)
 
 
 if __name__ == "__main__":

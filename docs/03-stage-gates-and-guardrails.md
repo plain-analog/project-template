@@ -45,6 +45,7 @@ These rules prevent silent electrical invalidation and benchmark gaming:
      }
    }
    ```
+7. **Clean Packaging of `form: extracted` Parasitic `ckt` Objects (`G5`)**: When packaging a post-layout PEX netlist into a TOA `ckt` (`form: extracted`), inline `.pex` / `.pxi` subcircuit body fragments directly inside the packaged netlist rather than leaving top-level `.pxi` fragments as standalone files, and align the `.subckt` pin order exactly with the frozen `ifc.yaml` port order (keeping model/corner selection in `tpl`, never inside `ckt`).
 
 ## 3. Compute, Scheduling, and Safety Guardrails
 

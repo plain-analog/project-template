@@ -600,35 +600,35 @@ def _parse_param_transforms(raw_transforms: Any, model_key: str) -> list[dict[st
     if not isinstance(raw_transforms, list):
         raise ValueError(f"device_map entry '{model_key}' field 'param_transforms' must be a list")
     parsed: list[dict[str, Any]] = []
+    supported_ops = ("scaled_ratio", "product", "perimeter")
     for idx, item in enumerate(raw_transforms):
         if not isinstance(item, dict):
             raise ValueError(f"device_map entry '{model_key}' param_transforms[{idx}] must be an object")
         op = str(item.get("op") or "").strip().lower()
-        if op != "scaled_ratio":
+        if op not in supported_ops:
             raise ValueError(
-                f"Unsupported param_transform op {op!r} in device_map entry '{model_key}' (supported: 'scaled_ratio')"
+                f"Unsupported param_transform op {op!r} in device_map entry '{model_key}' "
+                f"(supported: {', '.join(repr(o) for o in supported_ops)})"
             )
         out_key = str(item.get("out") or "").strip()
         if not out_key:
             raise ValueError(f"device_map entry '{model_key}' param_transforms[{idx}] missing 'out'")
-        if "scale" not in item:
-            raise ValueError(f"device_map entry '{model_key}' param_transforms[{idx}] missing 'scale'")
+        if op == "scaled_ratio":
+            if "scale" not in item:
+                raise ValueError(f"device_map entry '{model_key}' param_transforms[{idx}] missing 'scale'")
+            raw_scale = item["scale"]
+        else:
+            raw_scale = item.get("scale", 1.0)
         try:
-            scale = float(item["scale"])
+            scale = float(raw_scale)
         except (TypeError, ValueError) as exc:
             raise ValueError(
-                f"device_map entry '{model_key}' param_transforms[{idx}] invalid numeric 'scale': {item['scale']!r}"
+                f"device_map entry '{model_key}' param_transforms[{idx}] invalid numeric 'scale': {raw_scale!r}"
             ) from exc
         if not math.isfinite(scale):
             raise ValueError(
-                f"device_map entry '{model_key}' param_transforms[{idx}] non-finite 'scale': {item['scale']!r}"
+                f"device_map entry '{model_key}' param_transforms[{idx}] non-finite 'scale': {raw_scale!r}"
             )
-        num_key = str(item["num"]).strip().lstrip("$").lower() if item.get("num") is not None else None
-        den_key = str(item["den"]).strip().lstrip("$").lower() if item.get("den") is not None else None
-        if num_key == "":
-            num_key = None
-        if den_key == "":
-            den_key = None
         fmt = str(item.get("format") or ".6g").strip().lstrip(":") or ".6g"
         try:
             format(1.0, fmt)
@@ -638,18 +638,61 @@ def _parse_param_transforms(raw_transforms: Any, model_key: str) -> list[dict[st
             ) from exc
         unit = str(item.get("unit") or "").strip()
         overwrite = bool(item.get("overwrite", False))
-        parsed.append(
-            {
-                "op": op,
-                "out": out_key,
-                "scale": scale,
-                "num": num_key,
-                "den": den_key,
-                "overwrite": overwrite,
-                "unit": unit,
-                "format": fmt,
-            }
-        )
+
+        if op == "scaled_ratio":
+            num_key = str(item["num"]).strip().lstrip("$").lower() if item.get("num") is not None else None
+            den_key = str(item["den"]).strip().lstrip("$").lower() if item.get("den") is not None else None
+            if num_key == "":
+                num_key = None
+            if den_key == "":
+                den_key = None
+            parsed.append(
+                {
+                    "op": op,
+                    "out": out_key,
+                    "scale": scale,
+                    "num": num_key,
+                    "den": den_key,
+                    "overwrite": overwrite,
+                    "unit": unit,
+                    "format": fmt,
+                }
+            )
+        else:
+            raw_inputs = item.get("inputs")
+            if raw_inputs is not None:
+                if not isinstance(raw_inputs, list) or not raw_inputs:
+                    raise ValueError(
+                        f"device_map entry '{model_key}' param_transforms[{idx}] 'inputs' must be a non-empty list"
+                    )
+                in_keys = [str(k).strip().lstrip("$").lower() for k in raw_inputs if str(k).strip()]
+                if len(in_keys) != len(raw_inputs):
+                    raise ValueError(
+                        f"device_map entry '{model_key}' param_transforms[{idx}] 'inputs' contains empty parameter name"
+                    )
+            else:
+                a_key = str(item.get("a") or "").strip().lstrip("$").lower()
+                b_key = str(item.get("b") or "").strip().lstrip("$").lower()
+                if not a_key or not b_key:
+                    raise ValueError(
+                        f"device_map entry '{model_key}' param_transforms[{idx}] op '{op}' requires 'a' and 'b' (or 'inputs')"
+                    )
+                in_keys = [a_key, b_key]
+            if op == "perimeter" and len(in_keys) != 2:
+                raise ValueError(
+                    f"device_map entry '{model_key}' param_transforms[{idx}] op 'perimeter' requires exactly 2 operands"
+                )
+            parsed.append(
+                {
+                    "op": op,
+                    "out": out_key,
+                    "scale": scale,
+                    "inputs": in_keys,
+                    "overwrite": overwrite,
+                    "unit": unit,
+                    "format": fmt,
+                }
+            )
     return parsed
 
 
@@ -999,37 +1042,55 @@ def _apply_lvs_device_map(
             new_params.append(f"{dst_k}={raw_v}")
             effective_param_values[dst_low] = raw_v
 
-        # Evaluate declarative numeric transforms (e.g. scaled_ratio)
+        # Evaluate declarative numeric transforms (scaled_ratio, product, perimeter)
+        def _lookup_param_num(key: str) -> float | None:
+            raw_val = raw_param_values.get(key)
+            if raw_val is None:
+                raw_val = effective_param_values.get(key)
+            return _parse_spice_si_number(raw_val)
+
         for tf in spec.get("param_transforms") or []:
-            if tf["op"] != "scaled_ratio":
-                continue
+            op = tf["op"]
             out_key = tf["out"]
             out_low = out_key.lstrip("$").lower()
             if out_low in param_index_by_key and not tf["overwrite"]:
                 continue
 
-            if tf["num"] is not None:
-                raw_num = raw_param_values.get(tf["num"])
-                if raw_num is None:
-                    raw_num = effective_param_values.get(tf["num"])
-                num_val = _parse_spice_si_number(raw_num)
-                if num_val is None:
-                    continue
-            else:
-                num_val = 1.0
+            derived_val: float | None = None
+            if op == "scaled_ratio":
+                if tf["num"] is not None:
+                    num_val = _lookup_param_num(tf["num"])
+                    if num_val is None:
+                        continue
+                else:
+                    num_val = 1.0
 
-            if tf["den"] is not None:
-                raw_den = raw_param_values.get(tf["den"])
-                if raw_den is None:
-                    raw_den = effective_param_values.get(tf["den"])
-                den_val = _parse_spice_si_number(raw_den)
-                if den_val is None or den_val == 0.0:
+                if tf["den"] is not None:
+                    den_val = _lookup_param_num(tf["den"])
+                    if den_val is None or den_val == 0.0:
+                        continue
+                else:
+                    den_val = 1.0
+                derived_val = tf["scale"] * num_val / den_val
+            elif op == "product":
+                vals = [_lookup_param_num(k) for k in tf["inputs"]]
+                if any(v is None for v in vals):
                     continue
+                acc = tf["scale"]
+                for v in vals:
+                    assert v is not None
+                    acc *= v
+                derived_val = acc
+            elif op == "perimeter":
+                a_val = _lookup_param_num(tf["inputs"][0])
+                b_val = _lookup_param_num(tf["inputs"][1])
+                if a_val is None or b_val is None:
+                    continue
+                derived_val = tf["scale"] * 2.0 * (a_val + b_val)
             else:
-                den_val = 1.0
+                continue
 
-            derived_val = tf["scale"] * num_val / den_val
-            if not math.isfinite(derived_val):
+            if derived_val is None or not math.isfinite(derived_val):
                 continue
             formatted = _format_derived_param(derived_val, tf["format"], tf["unit"])
             if out_low in param_index_by_key:
@@ -1566,6 +1627,10 @@ def _submit_seancer_job(
         raw_tar = fetch_dir / "raw.tar.gz"
         if raw_tar.is_file():
             info["extracted_raw"] = _safe_extract_tar_gz(raw_tar, fetch_dir)
+        pex_tar = fetch_dir / "pex.tar.gz"
+        if pex_tar.is_file():
+            info["extracted_pex"] = _safe_extract_tar_gz(pex_tar, fetch_dir)
+            info["extracted_pex_dir"] = str(fetch_dir)
 
     info["status"] = "verified"
     info["ok"] = True
@@ -1595,6 +1660,96 @@ def _resolve_ngspice_scripts_dir(ng_bin: str, prefix: str | None) -> Path | None
         if (cand / "spinit").is_file():
             return cand
     return None
+
+
+def _resolve_pdk_spinit(pdk_dir: Path | None) -> Path | None:
+    """Locate an optional PDK-provided ngspice `spinit` (e.g. `set ngbehavior=hsa`)."""
+    if not pdk_dir or not pdk_dir.is_dir():
+        return None
+    candidates: list[Path] = []
+    pdk_json = pdk_dir / "pdk.json"
+    if pdk_json.is_file():
+        try:
+            meta = json.loads(pdk_json.read_text(encoding="utf-8"))
+            caps = meta.get("capabilities") or {}
+            for cap_key in ("simulation", "models"):
+                rel = (caps.get(cap_key) or {}).get("spinit")
+                if isinstance(rel, str) and rel.strip():
+                    cand = Path(rel.strip()).expanduser()
+                    if not cand.is_absolute():
+                        cand = (pdk_dir / cand).resolve()
+                    candidates.append(cand)
+        except (json.JSONDecodeError, OSError):
+            pass
+    candidates.extend(
+        [
+            pdk_dir / "frontend" / "models" / "libs.tech" / "combined" / "spinit",
+            pdk_dir / "frontend" / "models" / "libs.tech" / "ngspice" / "spinit",
+            pdk_dir / "frontend" / "models" / "spinit",
+        ]
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+    return None
+
+
+def _resolve_spinit_lines(spinit_path: Path, ng_bin: str | None = None) -> list[str]:
+    """Read a `spinit` file and absolutize resolvable relative `codemodel`/`osdi` paths."""
+    out: list[str] = []
+    cm_re = re.compile(r"^(\s*(?:codemodel|osdi)\s+)([^\s]+)(.*)$", re.IGNORECASE)
+    ng_bin_dir: Path | None = None
+    if ng_bin:
+        try:
+            ng_bin_dir = Path(ng_bin).resolve().parent
+        except OSError:
+            ng_bin_dir = None
+    for line in spinit_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = cm_re.match(line)
+        if m:
+            head, target, tail = m.group(1), m.group(2), m.group(3)
+            stripped_t = target.strip("\"'")
+            if stripped_t and not stripped_t.startswith("$") and not Path(stripped_t).is_absolute():
+                resolved_target: Path | None = None
+                for base in (spinit_path.parent, ng_bin_dir):
+                    if base is None:
+                        continue
+                    cand = (base / stripped_t).resolve()
+                    if cand.exists():
+                        resolved_target = cand
+                        break
+                if resolved_target is not None:
+                    out.append(f"{head}{resolved_target.as_posix()}{tail}")
+                    continue
+        out.append(line)
+    return out
+
+
+def _prepare_ngspice_scripts_dir(
+    ng_bin: str, prefix: str | None, pdk_dir: Path | None, sim_dir: Path
+) -> Path | None:
+    """Resolve `SPICE_SCRIPTS`, merging prefix `spinit` + PDK `spinit` when both exist."""
+    prefix_dir = _resolve_ngspice_scripts_dir(ng_bin, prefix)
+    prefix_spinit = (prefix_dir / "spinit").resolve() if prefix_dir else None
+    pdk_spinit = _resolve_pdk_spinit(pdk_dir)
+
+    if prefix_spinit and pdk_spinit:
+        if prefix_spinit == pdk_spinit:
+            return prefix_dir
+        merged_dir = sim_dir / ".ngspice_scripts"
+        merged_dir.mkdir(parents=True, exist_ok=True)
+        merged_lines: list[str] = [
+            "* Merged prefix + PDK spinit (generated by scripts/run_flow.py)",
+            *_resolve_spinit_lines(prefix_spinit, ng_bin=ng_bin),
+            "",
+            "* PDK spinit directives",
+            *_resolve_spinit_lines(pdk_spinit, ng_bin=ng_bin),
+        ]
+        (merged_dir / "spinit").write_text("\n".join(merged_lines) + "\n", encoding="utf-8", newline="\n")
+        return merged_dir.resolve()
+    if pdk_spinit:
+        return pdk_spinit.parent
+    return prefix_dir
 
 
 def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefix: str | None) -> dict[str, Any]:
@@ -1692,7 +1847,7 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
         sim_cmd = [ng_bin, *flags, "-r", str(raw_out), str(top_netlist)]
         ng_env: dict[str, str] | None = None
         if not os.environ.get("SPICE_SCRIPTS"):
-            scripts_dir = _resolve_ngspice_scripts_dir(ng_bin, prefix)
+            scripts_dir = _prepare_ngspice_scripts_dir(ng_bin, prefix, pdk_dir, sim_dir)
             if scripts_dir is not None:
                 ng_env = {"SPICE_SCRIPTS": str(scripts_dir)}
         res = run_cmd(sim_cmd, cwd=sim_dir, dry_run=False, env=ng_env)
@@ -2290,6 +2445,8 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
 
     py_runner = _find_klayout_runner(pdk_dir)
     failed = False
+    drc_failed = False
+    continue_on_drc_fail = bool(getattr(args, "continue_on_drc_fail", False))
     need_drc = args.kind in ("drc", "both", "all")
     need_lvs = args.kind in ("lvs", "both", "all")
     need_pex = args.kind in ("pex", "all")
@@ -2311,7 +2468,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
             steps.append(step)
             check_statuses.append(st)
             if st == "failed":
-                failed = True
+                drc_failed = True
         elif backend == "klayout":
             pa_ver_bin = find_tool("pa-verify", None, prefix)
             kl_py = find_tool("klayout-py", None, prefix)
@@ -2328,7 +2485,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 steps.append(step)
                 check_statuses.append(st)
                 if st == "failed":
-                    failed = True
+                    drc_failed = True
             elif py_runner and (kl_py or args.dry_run):
                 cmd = [
                     kl_py or "klayout-py",
@@ -2350,7 +2507,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                     check_statuses.append("verified")
                 else:
                     check_statuses.append("failed")
-                    failed = True
+                    drc_failed = True
             else:
                 deck = (
                     next(iter(sorted((pdk_dir / "verification" / "drc").glob("*.drc"))), None)
@@ -2376,7 +2533,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 elif res["returncode"] != 0:
                     drc_result = {"status": "failed", "returncode": res["returncode"], "report": str(rdb)}
                     check_statuses.append("failed")
-                    failed = True
+                    drc_failed = True
                 else:
                     # Raw `klayout -b` exits 0 even when a DRC deck writes violations to RDB.
                     # Never report verified PASS without a structured verdict parser.
@@ -2423,7 +2580,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
             steps.extend(s_steps)
             check_statuses.append(s_status)
             if s_status == "failed":
-                failed = True
+                drc_failed = True
         else:
             handoff = run_dir / f"{backend}-drc-handoff.json"
             if not args.dry_run:
@@ -2440,13 +2597,19 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
             steps.append({"step": f"drc_{backend}_handoff", "returncode": 0, "handoff": str(handoff)})
             check_statuses.append("dry_run" if args.dry_run else "handoff")
 
-    # Assemble shared reference schematic once when LVS and/or PEX is requested
+        if drc_failed and not continue_on_drc_fail:
+            failed = True
+
+    # Assemble shared reference schematic (and apply device_map.json once) when LVS and/or PEX is requested
     lvs_cfg = exe.get("lvs") or {}
+    pex_cfg = exe.get("pex") or {}
     lvs_format = str(args.lvs_format or lvs_cfg.get("format") or "spice").strip().lower()
     if lvs_format not in ("spice", "cdl"):
         raise ValueError(f"Unsupported LVS netlist format: {lvs_format!r} (expected 'spice' or 'cdl').")
     lvs_ext = "cdl" if lvs_format == "cdl" else "sp"
     base_netlist_path: Path | None = None
+    mapped_netlist_path: Path | None = None
+    device_map_info: dict[str, Any] | None = None
     subckt_name: str | None = args.subckt
 
     if not failed and (need_lvs or need_pex):
@@ -2491,18 +2654,15 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
         elif args.schematic:
             base_netlist_path = Path(args.schematic).resolve()
 
-    if not failed and need_lvs:
-        backend = lvs_cfg.get("backend", "pa-verify")
-        device_map_path = resolve_device_map(root, pdk_dir, lvs_cfg, args.device_map)
-        device_map_info: dict[str, Any] | None = None
-        netlist_path: Path | None = base_netlist_path
-
-        if not failed and device_map_path and netlist_path and not args.dry_run:
+        mapped_netlist_path = base_netlist_path
+        map_cfg = lvs_cfg if lvs_cfg.get("device_map") else pex_cfg
+        device_map_path = resolve_device_map(root, pdk_dir, map_cfg, args.device_map)
+        if not failed and device_map_path and mapped_netlist_path and not args.dry_run:
             mapped_out = run_dir / "lvs-ckt" / f"lvs_mapped.{lvs_ext}"
             device_map_info = _apply_lvs_device_map(
-                netlist_path, device_map_path, mapped_out, lvs_format=lvs_format
+                mapped_netlist_path, device_map_path, mapped_out, lvs_format=lvs_format
             )
-            netlist_path = mapped_out
+            mapped_netlist_path = mapped_out
             step_map: dict[str, Any] = {
                 "step": "lvs_device_map",
                 "returncode": 0,
@@ -2514,6 +2674,10 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
             if device_map_info.get("appended_stubs"):
                 step_map["appended_stubs"] = device_map_info["appended_stubs"]
             steps.append(step_map)
+
+    if not failed and need_lvs:
+        backend = lvs_cfg.get("backend", "pa-verify")
+        netlist_path: Path | None = mapped_netlist_path
 
         if not failed:
             if backend == "pa-verify":
@@ -2707,8 +2871,8 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 check_statuses.append("dry_run" if args.dry_run else "handoff")
 
     if not failed and need_pex:
-        pex_cfg = exe.get("pex") or {}
         backend = pex_cfg.get("backend", "pa-verify")
+        pex_netlist_path: Path | None = mapped_netlist_path
         pex_stem = args.top or subckt_name or gds_path.stem
         pex_out = (
             Path(args.pex_out).expanduser().resolve()
@@ -2727,7 +2891,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 pdk_dir=pdk_dir,
                 gds_path=gds_path,
                 out_path=pex_out,
-                schematic_path=base_netlist_path,
+                schematic_path=pex_netlist_path,
                 top=args.top or subckt_name,
                 mode=pex_mode,
                 no_coupling=bool(args.pex_no_coupling),
@@ -2736,6 +2900,8 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 run_dir=run_dir,
                 dry_run=args.dry_run,
             )
+            if isinstance(pex_result, dict) and device_map_info:
+                pex_result["device_map"] = device_map_info
             steps.append(step)
             check_statuses.append(st)
             if st == "failed":
@@ -2744,7 +2910,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
             seancer_bin = find_tool(str(pex_cfg.get("command") or "seancer"), None, prefix)
             if not seancer_bin:
                 raise RuntimeError("seancer binary not found on PATH or --prefix / PLAIN_ANALOG_HOME.")
-            if not base_netlist_path and not args.dry_run:
+            if not pex_netlist_path and not args.dry_run:
                 raise RuntimeError("Remote seancer PEX requires --ckt or --schematic.")
             sched_mode = str(pex_cfg.get("mode") or "batch").strip().lower()
             if sched_mode not in ("batch", "call"):
@@ -2775,7 +2941,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 job_kind=job_kind,
                 inputs=[
                     ("layout", str(gds_path)),
-                    ("schematic", str(base_netlist_path or f"<assembled.{lvs_ext}>")),
+                    ("schematic", str(pex_netlist_path or f"<assembled.{lvs_ext}>")),
                 ],
                 sets=sets,
                 run_id=f"{run_dir.name}-pex",
@@ -2789,6 +2955,10 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 min_budget_cpu_min=args.min_budget_cpu_min,
                 skip_usage_check=bool(args.skip_usage_check),
             )
+            if isinstance(pex_result, dict):
+                pex_result["lvs_format"] = lvs_format
+                if device_map_info:
+                    pex_result["device_map"] = device_map_info
             steps.extend(s_steps)
             check_statuses.append(s_status)
             if s_status == "failed":
@@ -2811,7 +2981,9 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                             "backend": backend,
                             "config": pex_cfg,
                             "gds": str(gds_path),
-                            "schematic": str(base_netlist_path) if base_netlist_path else None,
+                            "schematic": str(pex_netlist_path) if pex_netlist_path else None,
+                            "lvs_format": lvs_format,
+                            "device_map": device_map_info,
                             "top": args.top,
                             "subckt": subckt_name,
                             "mode": handoff_mode,
@@ -2827,6 +2999,8 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 "status": "dry_run" if args.dry_run else "handoff",
                 "ok": False,
                 "backend": backend,
+                "lvs_format": lvs_format,
+                "device_map": device_map_info,
                 "mode": handoff_mode,
                 "extract": pex_extract,
                 "handoff": str(handoff),
@@ -2862,6 +3036,8 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
         "pex": pex_result,
         "steps": steps,
     }
+    if continue_on_drc_fail:
+        summary["continue_on_drc_fail"] = True
     (run_dir / "verify-summary.json").write_text(
         json.dumps(summary, indent=2) + "\n", encoding="utf-8", newline="\n"
     )
@@ -3040,6 +3216,11 @@ def main(argv: list[str] | None = None) -> int:
         "--skip-usage-check",
         action="store_true",
         help="Skip pre-flight `seancer usage` quota check before --submit.",
+    )
+    p_ver.add_argument(
+        "--continue-on-drc-fail",
+        action="store_true",
+        help="Proceed to LVS and PEX even if DRC fails (overall summary still preserves DRC failure).",
     )
     p_ver.add_argument("--run-id", default=None, help="Unique run ID under runs/.")
     p_ver.add_argument("--dry-run", action="store_true", help="Preview commands without running engines.")
