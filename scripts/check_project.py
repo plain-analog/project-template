@@ -332,6 +332,102 @@ def find_tool(
     return found
 
 
+def _probe_toa_flags(resolved_toa: str) -> tuple[bool, bool]:
+    """Probe `toa --help` once to detect `--rnl-path` (>= 0.3.3) and `--mount` (>= 0.3.2) support."""
+    try:
+        proc = subprocess.run([resolved_toa, "--help"], capture_output=True, text=True, check=False)
+    except OSError:
+        return False, False
+    help_text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    return ("--rnl-path" in help_text), ("--mount" in help_text)
+
+
+def _resolve_pdk_laylark_root(pdk_dir: Path | None) -> Path | None:
+    """Resolve canonical @pdk Laylark root: pdk.json laylark_root -> backend/laylark (or backend/laylark/tech)."""
+    if not pdk_dir or not pdk_dir.is_dir():
+        return None
+    pdk_json = pdk_dir / "pdk.json"
+    if pdk_json.is_file():
+        try:
+            meta = json.loads(pdk_json.read_text(encoding="utf-8"))
+            rel = (
+                ((meta.get("capabilities") or {}).get("layout") or {}).get("laylark_root")
+                or meta.get("laylark_root")
+                or (meta.get("backend") or {}).get("laylark_root")
+            )
+            if isinstance(rel, str) and rel.strip():
+                cand = Path(rel.strip()).expanduser()
+                if not cand.is_absolute():
+                    cand = (pdk_dir / cand).resolve()
+                if cand.is_dir():
+                    return cand.resolve()
+        except (json.JSONDecodeError, OSError):
+            pass
+    pdk_lyk = pdk_dir / "backend" / "laylark"
+    pdk_tech = pdk_lyk / "tech"
+    if pdk_lyk.is_dir() and any(pdk_lyk.glob("*.lyk")):
+        return pdk_lyk.resolve()
+    if pdk_tech.is_dir():
+        return pdk_tech.resolve()
+    if pdk_lyk.is_dir():
+        return pdk_lyk.resolve()
+    return None
+
+
+def _resolve_pdk_native_root(pdk_dir: Path | None) -> Path | None:
+    """Resolve legacy @native Laylark root: pdk.json native_root -> backend/laylark/native."""
+    if not pdk_dir or not pdk_dir.is_dir():
+        return None
+    pdk_json = pdk_dir / "pdk.json"
+    if pdk_json.is_file():
+        try:
+            meta = json.loads(pdk_json.read_text(encoding="utf-8"))
+            rel = (
+                ((meta.get("capabilities") or {}).get("layout") or {}).get("native_root")
+                or meta.get("native_root")
+                or (meta.get("backend") or {}).get("native_root")
+            )
+            if isinstance(rel, str) and rel.strip():
+                cand = Path(rel.strip()).expanduser()
+                if not cand.is_absolute():
+                    cand = (pdk_dir / cand).resolve()
+                if cand.is_dir():
+                    return cand.resolve()
+        except (json.JSONDecodeError, OSError):
+            pass
+    default_native = pdk_dir / "backend" / "laylark" / "native"
+    return default_native.resolve() if default_native.is_dir() else None
+
+
+def _lib_declares_external_slot(lib_dir: Path, slot: str) -> bool:
+    """Return True if any lay.yaml under lib_dir declares `uses.<slot>: external`."""
+    if not lib_dir.is_dir():
+        return False
+    slot_re = re.compile(rf"\b{re.escape(slot)}\s*:\s*['\"]?external['\"]?\b")
+    for dpath, dnames, fnames in os.walk(lib_dir):
+        dnames[:] = [d for d in dnames if d not in SKIP_DIRS]
+        if "lay.yaml" not in fnames:
+            continue
+        ly_path = Path(dpath) / "lay.yaml"
+        try:
+            txt = ly_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        try:
+            data = parse_simple_yaml(txt)
+            uses = data.get("uses")
+            if isinstance(uses, dict):
+                if str(uses.get(slot) or "").strip().lower() == "external":
+                    return True
+                continue
+        except Exception:
+            pass
+        uncommented = "\n".join(line.split("#", 1)[0] for line in txt.splitlines())
+        if slot_re.search(uncommented):
+            return True
+    return False
+
+
 def check_repo(
     root: Path,
     toa_bin: str | None,
@@ -661,17 +757,40 @@ def check_repo(
     # 10. Optional live `toa verify --types --json`
     resolved_toa = find_tool("toa", toa_bin, effective_prefix)
     if resolved_toa:
+        has_rnl_path, has_mount = _probe_toa_flags(resolved_toa)
+        toa_rnl_paths: list[str] = []
+        if has_rnl_path:
+            if rnl_symbols_dir:
+                toa_rnl_paths.append(str(rnl_symbols_dir))
+            if pdk_dir and (pdk_dir / "stdcells" / "symbols.rnl").is_file():
+                toa_rnl_paths.append(str((pdk_dir / "stdcells").resolve()))
+        pdk_laylark_root = _resolve_pdk_laylark_root(pdk_dir) if has_mount else None
+        pdk_native_root = _resolve_pdk_native_root(pdk_dir) if has_mount else None
+
         toa_results: list[dict[str, Any]] = []
+        reported_mounts: list[str] = []
         for lib_dir in toa_roots:
+            lib_mounts: list[str] = []
+            if has_mount and pdk_laylark_root is not None:
+                lib_mounts.append(f"pdk={pdk_laylark_root}")
+            if has_mount and pdk_native_root is not None and _lib_declares_external_slot(lib_dir, "native"):
+                lib_mounts.append(f"native={pdk_native_root}")
+            for m_spec in lib_mounts:
+                if m_spec not in reported_mounts:
+                    reported_mounts.append(m_spec)
+
             cmd = [
                 resolved_toa,
                 "--offline",
                 "--no-workspace",
                 "verify",
                 "--types",
-                "--json",
-                str(lib_dir),
             ]
+            for m_spec in lib_mounts:
+                cmd.extend(["--mount", m_spec])
+            for r_path in toa_rnl_paths:
+                cmd.extend(["--rnl-path", r_path])
+            cmd.extend(["--json", str(lib_dir)])
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
             final_rec: dict[str, Any] | None = None
             diags: list[dict[str, Any]] = []
@@ -700,7 +819,12 @@ def check_repo(
             )
             if not ok_flag:
                 errors.append(f"toa verify --types failed on {rel_lib}: {diags or proc.stderr.strip()}")
-        checks["toa_verify"] = {"tool": resolved_toa, "libraries": toa_results}
+        checks["toa_verify"] = {
+            "tool": resolved_toa,
+            "rnl_paths": toa_rnl_paths,
+            "mounts": reported_mounts,
+            "libraries": toa_results,
+        }
     else:
         unchecked.append({"what": "toa verify --types", "why": "toa binary not found on PATH or PLAIN_ANALOG_HOME"})
 

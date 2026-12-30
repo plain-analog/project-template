@@ -333,6 +333,119 @@ class TestCheckProject(unittest.TestCase):
             self.assertTrue(res["ok"], res["errors"])
             self.assertEqual(res["checks"]["leak_scan"]["findings"], 0)
 
+    def test_toa_verify_capability_gated_rnl_path_and_mount(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-toacap-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            _make_minimal_repo(root, toa_lib="toa-lib")
+
+            lay_dir = root / "toa-lib" / "lay_draft-amp"
+            _write_lf(lay_dir / "toa.yaml", "toa: 1\ntype: lay\ntitle: Amp\nlicense: MIT\n")
+            _write_lf(lay_dir / "lay.yaml", "kind: laylark\nuses:\n  pdk: external\n  native: external\n")
+
+            pdk = tmp / "mock_pdk"
+            _write_lf(
+                pdk / "pdk.json",
+                json.dumps(
+                    {
+                        "schema": "plain-analog-pdk/1",
+                        "capabilities": {"layout": {"laylark_root": "backend/laylark/tech"}},
+                    }
+                )
+                + "\n",
+            )
+            _write_lf(pdk / "frontend" / "symbols" / "symbols.rnl", '@PACKAGE(name="pdk-mock")\n')
+            _write_lf(pdk / "stdcells" / "symbols.rnl", '@PACKAGE(name="pdk-mock-stdcells")\n')
+            _write_lf(pdk / "backend" / "laylark" / "tech" / "tech.lyk", "# tech\n")
+            _write_lf(pdk / "backend" / "laylark" / "native" / "native.lyk", "# native\n")
+
+            # 1. Mock toa >= 0.3.3 advertising both --rnl-path and --mount in --help
+            log_new = tmp / "toa_new_calls.jsonl"
+            mock_toa_new = tmp / "mock_toa_new.py"
+            _write_lf(
+                mock_toa_new,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "args = sys.argv[1:]",
+                        f"with open({str(log_new)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps(args) + '\\n')",
+                        "if '--help' in args:",
+                        "    print('toa verify TARGET... [--types [--mount SLOT=LAY|DIR]... [--rnl-path DIR]...]')",
+                        "    sys.exit(0)",
+                        "print(json.dumps({'kind': 'result', 'ok': True, 'errors': 0, 'warnings': 0, 'unchecked': []}))",
+                    ]
+                )
+                + "\n",
+            )
+            toa_new_shim = _make_shim(tmp / "bin_new", "toa", mock_toa_new)
+
+            res_new = check_project.check_repo(
+                root, str(toa_new_shim), "__none__", "__none__", pdk_override=str(pdk)
+            )
+            self.assertTrue(res_new["ok"], res_new["errors"])
+            tv_new = res_new["checks"]["toa_verify"]
+            sym_dir = str((pdk / "frontend" / "symbols").resolve())
+            std_dir = str((pdk / "stdcells").resolve())
+            tech_dir = str((pdk / "backend" / "laylark" / "tech").resolve())
+            nat_dir = str((pdk / "backend" / "laylark" / "native").resolve())
+            self.assertEqual(tv_new["rnl_paths"], [sym_dir, std_dir])
+            self.assertEqual(tv_new["mounts"], [f"pdk={tech_dir}", f"native={nat_dir}"])
+
+            calls_new = [json.loads(ln) for ln in log_new.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(calls_new[0], ["--help"])
+            verify_args_new = calls_new[1]
+            self.assertIn("--rnl-path", verify_args_new)
+            self.assertIn(sym_dir, verify_args_new)
+            self.assertIn(std_dir, verify_args_new)
+            self.assertIn("--mount", verify_args_new)
+            self.assertIn(f"pdk={tech_dir}", verify_args_new)
+            self.assertIn(f"native={nat_dir}", verify_args_new)
+
+            # 2. Without native: external in lay.yaml, only pdk mount is passed (not native)
+            _write_lf(lay_dir / "lay.yaml", "kind: laylark\nuses:\n  pdk: external\n")
+            res_pdk_only = check_project.check_repo(
+                root, str(toa_new_shim), "__none__", "__none__", pdk_override=str(pdk)
+            )
+            self.assertTrue(res_pdk_only["ok"], res_pdk_only["errors"])
+            self.assertEqual(res_pdk_only["checks"]["toa_verify"]["mounts"], [f"pdk={tech_dir}"])
+
+            # 3. Mock older toa (e.g. 0.3.1) WITHOUT --rnl-path or --mount in --help
+            log_old = tmp / "toa_old_calls.jsonl"
+            mock_toa_old = tmp / "mock_toa_old.py"
+            _write_lf(
+                mock_toa_old,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "args = sys.argv[1:]",
+                        f"with open({str(log_old)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps(args) + '\\n')",
+                        "if '--help' in args:",
+                        "    print('toa verify TARGET... [--types] [--sha256]')",
+                        "    sys.exit(0)",
+                        "if '--rnl-path' in args or '--mount' in args:",
+                        "    sys.stderr.write('unknown flag\\n')",
+                        "    sys.exit(2)",
+                        "print(json.dumps({'kind': 'result', 'ok': True, 'errors': 0, 'warnings': 0, 'unchecked': []}))",
+                    ]
+                )
+                + "\n",
+            )
+            toa_old_shim = _make_shim(tmp / "bin_old", "toa", mock_toa_old)
+
+            res_old = check_project.check_repo(
+                root, str(toa_old_shim), "__none__", "__none__", pdk_override=str(pdk)
+            )
+            self.assertTrue(res_old["ok"], res_old["errors"])
+            tv_old = res_old["checks"]["toa_verify"]
+            self.assertEqual(tv_old["rnl_paths"], [])
+            self.assertEqual(tv_old["mounts"], [])
+            calls_old = [json.loads(ln) for ln in log_old.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(calls_old[0], ["--help"])
+            self.assertNotIn("--rnl-path", calls_old[1])
+            self.assertNotIn("--mount", calls_old[1])
+
 
 class TestRunFlow(unittest.TestCase):
     def test_external_workspace_source_jsonl_spec51(self) -> None:

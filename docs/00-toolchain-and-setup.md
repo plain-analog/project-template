@@ -92,6 +92,9 @@ toa --json evd check --fix toa-lib/evd_draft-<tag>
 toa --json evd compare evd_<hashA> evd_<hashB>
 ```
 
+- With `toa >= 0.3.3`, pass repeatable `--rnl-path <pdk>/frontend/symbols` (and `--rnl-path <pdk>/stdcells` if used) on `toa ckt check`, `toa ifc check`, `toa seal`, `toa verify --types`, and `toa check --types`, alongside repeatable `--mount pdk=<laylark_root>` on `toa verify --types` / `toa lay check` (`toa >= 0.3.2`). `scripts/check_project.py` probes `toa --help` and forwards `--rnl-path` and `--mount` automatically when supported.
+- On `toa >= 0.3.3`, `toa-tpl check` / `toa seal` emits a non-blocking `W_TPL_MC_SPICE` warning when a SPICE `tbn` is paired with `statistics` (use Spectre or another simulator supporting `statistics` for Monte Carlo plans).
+
 ### RNL 0.4
 
 ```sh
