@@ -46,6 +46,7 @@ These rules prevent silent electrical invalidation and benchmark gaming:
    }
    ```
 7. **Clean Packaging of `form: extracted` Parasitic `ckt` Objects (`G5`)**: When packaging a post-layout PEX netlist into a TOA `ckt` (`form: extracted`), inline `.pex` / `.pxi` subcircuit body fragments directly inside the packaged netlist rather than leaving top-level `.pxi` fragments as standalone files, and align the `.subckt` pin order exactly with the frozen `ifc.yaml` port order (keeping model/corner selection in `tpl`, never inside `ckt`).
+8. **Strict Signoff Provenance (`--signoff`, `G4`–`G5`)**: Direct `--schematic` runs remain available for exploratory debug (`provenance.reference_origin: "direct_schematic_exploratory"`), but signoff LVS/PEX runs should pass `--signoff --lay lay_<40-hex> --ckt ckt_<40-hex> --gds <layout.gds> --top <cell>` to `scripts/run_flow.py verify`. `--signoff` rejects direct `--schematic` inputs, verifies GDS digests against checked build + offline `laylark assert` replay evidence (`completed: true`, `0` violations, `0` unchecked), resolves `--top` through its exact `output_root -> logical_root -> gen_id -> master -> cell_source` binding in `lay.yaml` against `--ckt` and its `ifc`, derives one mapped CDL shared by LVS and PEX, and separates `handoff_status`, `job_status`, and `lvs_verdict` in `verify-summary.json`.
 
 ## 3. Compute, Scheduling, and Safety Guardrails
 

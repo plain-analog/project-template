@@ -2321,6 +2321,702 @@ class TestRunFlow(unittest.TestCase):
             # Missing operand 'l' safely skipped without error
             self.assertIn("C4 a vss mim_lvs w=2u", lines)
 
+    def test_signoff_two_root_provenance_and_negative_cases(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-signoff2-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            root.mkdir()
+
+            lay_id = "lay_" + "a" * 40
+            ckt_a = "ckt_" + "1" * 40
+            ifc_a = "ifc_" + "2" * 40
+            ckt_b = "ckt_" + "3" * 40
+            ifc_b = "ifc_" + "4" * 40
+            ifc_other = "ifc_" + "9" * 40
+
+            # Sealed layout declaring two source cells whose emitted GDS cell names differ from function names
+            lay_dir = root / "toa-lib" / lay_id
+            _write_lf(lay_dir / "toa.yaml", "toa: 1\ntype: lay\ntitle: DualRoot\nlicense: MIT\n")
+            _write_lf(lay_dir / "src" / "main.lyk", "# two-root layout source\n")
+            lay_yaml_valid = "\n".join(
+                [
+                    "kind: laylark",
+                    "language: laylark_0_2",
+                    "cells:",
+                    f"  main.lyk:build_alpha: {{tech: Tech, ifc: {ifc_a}, ckt: {ckt_a}}}",
+                    f"  main.lyk:build_beta: {{tech: Tech, ifc: {ifc_b}, ckt: {ckt_b}}}",
+                ]
+            ) + "\n"
+            _write_lf(lay_dir / "lay.yaml", lay_yaml_valid)
+
+            # Two sealed circuits (alpha_core, beta_core)
+            ckt_a_dir = root / "toa-lib" / ckt_a
+            _write_lf(ckt_a_dir / "toa.yaml", "toa: 1\ntype: ckt\ntitle: Alpha\nlicense: MIT\n")
+            _write_lf(ckt_a_dir / "ckt.yaml", f"ifc: {ifc_a}\nsubckt: alpha_core\nform: transistor\nfiles:\n  netlist: [alpha.sp]\n")
+            _write_lf(ckt_a_dir / "alpha.sp", ".SUBCKT alpha_core a b\nXM1 a b 0 0 / nmos_macro w=2u l=0.5u\n.ENDS alpha_core\n")
+
+            ckt_b_dir = root / "toa-lib" / ckt_b
+            _write_lf(ckt_b_dir / "toa.yaml", "toa: 1\ntype: ckt\ntitle: Beta\nlicense: MIT\n")
+            _write_lf(ckt_b_dir / "ckt.yaml", f"ifc: {ifc_b}\nsubckt: beta_core\nform: transistor\nfiles:\n  netlist: [beta.sp]\n")
+            _write_lf(ckt_b_dir / "beta.sp", ".SUBCKT beta_core x y\nXM1 x y 0 0 / nmos_macro w=4u l=0.5u\n.ENDS beta_core\n")
+
+            dmap = root / "verification" / "lvs" / "device_map.json"
+            _write_lf(
+                dmap,
+                json.dumps(
+                    {
+                        "schema": "plain-analog-lvs-device-map/1",
+                        "mappings": {
+                            "nmos_macro": {"prefix": "M", "lvs_device": "nmos_lvs", "terminals": 4}
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+
+            # Build realistic two-root Laylark output + offline replay + toa lay assemble run dir
+            lay_run_root = tmp / "lay_run"
+            asm_dir = lay_run_root / "assemble"
+            build_dir = lay_run_root / "out"
+            asm_dir.mkdir(parents=True)
+            build_dir.mkdir(parents=True)
+            gds = build_dir / "layout.gds"
+            gds.write_bytes(b"MOCK-DUAL-ROOT-GDS-BYTES-V1")
+            gds_md5 = run_flow._file_md5(gds)
+            gds_sha = run_flow._file_sha256(gds)
+
+            _write_lf(asm_dir / "eval-config.json", json.dumps({"schema": "laylark.eval_config", "schema_version": "0.2"}) + "\n")
+            lay_run_json = {
+                "toa": "run/1",
+                "kind": "layout",
+                "draft": False,
+                "target": lay_id,
+                "written": [
+                    {"path": "eval-config.json", "sha256": run_flow._file_sha256(asm_dir / "eval-config.json")}
+                ],
+                "input_coverage": [
+                    {"root": lay_id, "rel": "main.lyk", "status": "sealed", "sha256": run_flow._file_sha256(lay_dir / "src" / "main.lyk")}
+                ],
+            }
+            _write_lf(asm_dir / "toa-run.json", json.dumps(lay_run_json, indent=2) + "\n")
+
+            def _make_manifest_and_evidence(
+                *,
+                gens: list[dict[str, object]] | None = None,
+                override_gds_md5: str | None = None,
+            ) -> None:
+                eff_md5 = override_gds_md5 or gds_md5
+                gen_alpha = {
+                    "gen_id": "gen:0",
+                    "final_strname": {"utf8": "ALPHA_GDS_TOP"},
+                    "cell_source": {"root": lay_id, "file": "main.lyk", "cell": "build_alpha"},
+                }
+                gen_beta = {
+                    "gen_id": "gen:1",
+                    "final_strname": {"utf8": "BETA_GDS_TOP"},
+                    "cell_source": {"root": lay_id, "file": "main.lyk", "cell": "build_beta"},
+                }
+                eff_gens = gens if gens is not None else [gen_alpha, gen_beta]
+                out_roots = [
+                    {"logical_root_id": "root:0", "gen_id": "gen:0", "final_strname": {"utf8": "ALPHA_GDS_TOP"}},
+                    {"logical_root_id": "root:1", "gen_id": "gen:1", "final_strname": {"utf8": "BETA_GDS_TOP"}},
+                ]
+                sm_doc = {
+                    "schema": "laylark.structure_manifest",
+                    "schema_version": "0.2",
+                    "gds_md5": eff_md5,
+                    "gds_sha256": gds_sha if override_gds_md5 is None else "0" * 64,
+                    "output_roots": out_roots,
+                    "logical_roots": out_roots,
+                    "generations": eff_gens,
+                    "masters": [
+                        {"final_strname": {"utf8": "ALPHA_GDS_TOP"}, "logical_generations": [gen_alpha]},
+                        {"final_strname": {"utf8": "BETA_GDS_TOP"}, "logical_generations": [gen_beta]},
+                    ],
+                }
+                ce_doc = {
+                    "schema": "laylark.check_evidence",
+                    "schema_version": "0.2",
+                    "gds_md5": eff_md5,
+                    "logical_roots": out_roots,
+                    "generations": [{"gen_id": "gen:0"}, {"gen_id": "gen:1"}],
+                }
+                _write_lf(build_dir / "structure-manifest.json", json.dumps(sm_doc, indent=2) + "\n")
+                _write_lf(build_dir / "check-evidence.json", json.dumps(ce_doc, indent=2) + "\n")
+                ce_md5 = run_flow._file_md5(build_dir / "check-evidence.json")
+                sm_md5 = run_flow._file_md5(build_dir / "structure-manifest.json")
+                rep_doc = {
+                    "schema": "laylark.check_report",
+                    "schema_version": "0.2",
+                    "check_level": "full",
+                    "completed": True,
+                    "tops": [
+                        {
+                            "completed": True,
+                            "check_top": {"logical_root_id": "root:0", "final_strname": {"utf8": "ALPHA_GDS_TOP"}},
+                            "inputs_md5": {"gds": eff_md5, "check_evidence": ce_md5},
+                            "summary": {
+                                "skipped_subcell_assertions": 0,
+                                "state_counts": {"satisfied": 4, "violation": 0, "unchecked": 0, "waived": 0},
+                            },
+                        },
+                        {
+                            "completed": True,
+                            "check_top": {"logical_root_id": "root:1", "final_strname": {"utf8": "BETA_GDS_TOP"}},
+                            "inputs_md5": {"gds": eff_md5, "check_evidence": ce_md5},
+                            "summary": {
+                                "skipped_subcell_assertions": 0,
+                                "state_counts": {"satisfied": 6, "violation": 0, "unchecked": 0, "waived": 0},
+                            },
+                        },
+                    ],
+                }
+                _write_lf(build_dir / "check-report.json", json.dumps(rep_doc, indent=2) + "\n")
+                _write_lf(lay_run_root / "replay-report.json", json.dumps(rep_doc, indent=2) + "\n")
+                _write_lf(
+                    build_dir / "eval-report.json",
+                    json.dumps(
+                        {
+                            "schema": "laylark.eval_report",
+                            "completed": True,
+                            "outputs": {
+                                "gds_md5": eff_md5,
+                                "check_evidence_md5": ce_md5,
+                                "structure_manifest_md5": sm_md5,
+                            },
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                )
+
+            _make_manifest_and_evidence()
+
+            # Mock toa ckt assemble writing valid toa-run.json with real SHA-256 written digests
+            mock_toa_py = tmp / "mock_toa_signoff.py"
+            _write_lf(
+                mock_toa_py,
+                "\n".join(
+                    [
+                        "import hashlib, json, os, sys",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        "out_dir = Path(args[args.index('-o') + 1])",
+                        "out_dir.mkdir(parents=True, exist_ok=True)",
+                        "ckt_dir = Path(args[args.index('assemble') + 1])",
+                        "ckt_id = ckt_dir.name",
+                        "sp_files = sorted(ckt_dir.glob('*.sp'))",
+                        "src_sp = sp_files[0]",
+                        "subckt = 'alpha_core' if 'alpha' in src_sp.name else 'beta_core'",
+                        "ifc_id = ('ifc_' + '2'*40) if subckt == 'alpha_core' else ('ifc_' + '4'*40)",
+                        "body = src_sp.read_text(encoding='utf-8')",
+                        "top_cdl = out_dir / 'input.cdl'",
+                        "top_cdl.write_text(body, encoding='utf-8', newline='\\n')",
+                        "sha = hashlib.sha256(top_cdl.read_bytes()).hexdigest()",
+                        "if os.environ.get('MOCK_BAD_CKT_HASH') == '1':",
+                        "    sha = '0' * 64",
+                        "run_json = {",
+                        "  'toa': 'run/1', 'kind': 'circuit', 'inputs': {'ckt': ckt_id}, 'subckt': subckt,",
+                        "  'top': 'input.cdl', 'objects': [{'name': ckt_id, 'object': ckt_id}, {'name': ifc_id, 'object': ifc_id}],",
+                        "  'written': [{'path': 'input.cdl', 'sha256': sha}],",
+                        "}",
+                        "(out_dir / 'toa-run.json').write_text(json.dumps(run_json, indent=2) + '\\n', encoding='utf-8')",
+                        "print(json.dumps({'kind': 'result', 'ok': True}))",
+                    ]
+                )
+                + "\n",
+            )
+            toa_shim = _make_shim(tmp / "bin", "toa", mock_toa_py)
+
+            seancer_log = tmp / "seancer_signoff.jsonl"
+            mock_seancer_py = tmp / "mock_seancer_signoff.py"
+            _write_lf(
+                mock_seancer_py,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "args = sys.argv[1:]",
+                        f"with open({str(seancer_log)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps(args) + '\\n')",
+                        "print(json.dumps({'ok': True, 'handle': 'h-signoff', 'state': 'succeeded', 'verdict': 'pass'}))",
+                    ]
+                )
+                + "\n",
+            )
+            seancer_shim = _make_shim(tmp / "bin", "seancer", mock_seancer_py)
+
+            _write_lf(
+                root / "project.yaml",
+                "\n".join(
+                    [
+                        "schema: plain-analog-project/1",
+                        "name: signoff-test",
+                        "title: Signoff Test",
+                        "toolchain: {toa: '0.3.3', rnl: '0.7.0', laylark: '0.2'}",
+                        "pdk: {id: ext-pdk, maturity: release, path: ''}",
+                        "execution:",
+                        "  simulator: {backend: ngspice, command: ngspice}",
+                        f"  drc: {{backend: seancer, command: {seancer_shim.as_posix()}, job_type: layout.calibre-drc@1}}",
+                        f"  lvs: {{backend: seancer, command: {seancer_shim.as_posix()}, job_type: layout.calibre-lvs@1, format: cdl}}",
+                        f"  pex: {{backend: seancer, command: {seancer_shim.as_posix()}, job_type: layout.calibre-pex@1, mode: batch, extract: rcc}}",
+                        "paths: {toa_lib: toa-lib, runs: runs}",
+                    ]
+                )
+                + "\n",
+            )
+
+            def _run_signoff(
+                top_name: str,
+                ckt_ref: str,
+                run_id: str,
+                *,
+                kind: str = "lvs",
+                submit: bool = True,
+                extra_args: list[str] | None = None,
+                env_extra: dict[str, str] | None = None,
+            ) -> subprocess.CompletedProcess[str]:
+                cmd = [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--toa",
+                    str(toa_shim),
+                    "--json",
+                    "verify",
+                    "--signoff",
+                    "--kind",
+                    kind,
+                    "--lay",
+                    lay_id,
+                    "--ckt",
+                    ckt_ref,
+                    "--gds",
+                    str(gds),
+                    "--top",
+                    top_name,
+                    "--build-dir",
+                    str(build_dir),
+                    "--run-id",
+                    run_id,
+                ]
+                if submit:
+                    cmd.extend(["--submit", "--skip-usage-check", "--fetch", "none"])
+                if extra_args:
+                    cmd.extend(extra_args)
+                env = dict(os.environ)
+                if env_extra:
+                    env.update(env_extra)
+                return subprocess.run(cmd, capture_output=True, text=True, env=env)
+
+            # 1. Valid pairing A (emitted GDS name ALPHA_GDS_TOP != function build_alpha) -> PASS + shared CDL in LVS & PEX
+            p_ok_a = _run_signoff("ALPHA_GDS_TOP", ckt_a, "so-ok-a", kind="all", submit=False)
+            self.assertEqual(p_ok_a.returncode, 2, p_ok_a.stdout + p_ok_a.stderr)
+            out_a = json.loads(p_ok_a.stdout)
+            self.assertEqual(out_a["status"], "handoff")
+            self.assertEqual(out_a["handoff_status"], "created")
+            self.assertEqual(out_a["job_status"], "not_run")
+            self.assertEqual(out_a["lvs_verdict"], "not_run")
+            self.assertEqual(out_a["provenance"]["reference_origin"], "sealed_circuit_signoff")
+            self.assertEqual(out_a["provenance"]["source_cell"], "main.lyk:build_alpha")
+            self.assertEqual(out_a["provenance"]["interface"], ifc_a)
+            self.assertEqual(out_a["provenance"]["gds_sha256"], gds_sha)
+            self.assertIsNotNone(out_a["provenance"]["cdl_sha256"])
+            # LVS and PEX handoffs share the exact same single derived mapped CDL bytes
+            lvs_ho = json.loads(Path(out_a["lvs"]["handoff"]).read_text(encoding="utf-8"))
+            pex_ho = json.loads(Path(out_a["pex"]["handoff"]).read_text(encoding="utf-8"))
+            self.assertEqual(lvs_ho["schematic"], pex_ho["schematic"])
+            self.assertEqual(lvs_ho["cdl_sha256"], pex_ho["cdl_sha256"])
+            self.assertEqual(lvs_ho["cdl_sha256"], out_a["provenance"]["cdl_sha256"])
+
+            # Valid pairing A with live submit -> verified + handoff_status=submitted, job_status=succeeded, lvs_verdict=match
+            p_sub_a = _run_signoff("ALPHA_GDS_TOP", ckt_a, "so-sub-a", kind="lvs", submit=True)
+            self.assertEqual(p_sub_a.returncode, 0, p_sub_a.stdout + p_sub_a.stderr)
+            sub_a = json.loads(p_sub_a.stdout)
+            self.assertEqual(sub_a["handoff_status"], "submitted")
+            self.assertEqual(sub_a["job_status"], "succeeded")
+            self.assertEqual(sub_a["lvs_verdict"], "match")
+
+            # 2. Valid pairing B (emitted GDS name BETA_GDS_TOP != function build_beta) -> PASS
+            p_ok_b = _run_signoff("BETA_GDS_TOP", ckt_b, "so-ok-b", kind="lvs", submit=True)
+            self.assertEqual(p_ok_b.returncode, 0, p_ok_b.stdout + p_ok_b.stderr)
+            out_b = json.loads(p_ok_b.stdout)
+            self.assertEqual(out_b["provenance"]["source_cell"], "main.lyk:build_beta")
+            self.assertEqual(out_b["provenance"]["interface"], ifc_b)
+            self.assertEqual(out_b["lvs_verdict"], "match")
+
+            # 3. Crossed pairings (ALPHA_GDS_TOP + ckt_b, and BETA_GDS_TOP + ckt_a) -> BOTH REJECTED before seancer runs
+            prior_calls = len(seancer_log.read_text(encoding="utf-8").splitlines())
+            p_cross_1 = _run_signoff("ALPHA_GDS_TOP", ckt_b, "so-cross-1")
+            p_cross_2 = _run_signoff("BETA_GDS_TOP", ckt_a, "so-cross-2")
+            self.assertEqual(p_cross_1.returncode, 1)
+            self.assertIn("circuit mismatch", p_cross_1.stdout.lower())
+            self.assertEqual(p_cross_2.returncode, 1)
+            self.assertIn("circuit mismatch", p_cross_2.stdout.lower())
+            self.assertEqual(len(seancer_log.read_text(encoding="utf-8").splitlines()), prior_calls)
+
+            # 4. Missing gen_id rejected
+            _make_manifest_and_evidence(
+                gens=[
+                    {"final_strname": {"utf8": "ALPHA_GDS_TOP"}, "cell_source": {"root": lay_id, "file": "main.lyk", "cell": "build_alpha"}},
+                    {"gen_id": "gen:1", "final_strname": {"utf8": "BETA_GDS_TOP"}, "cell_source": {"root": lay_id, "file": "main.lyk", "cell": "build_beta"}},
+                ]
+            )
+            p_miss_gen = _run_signoff("ALPHA_GDS_TOP", ckt_a, "so-miss-gen")
+            self.assertEqual(p_miss_gen.returncode, 1)
+            self.assertIn("missing 'gen_id'", p_miss_gen.stdout)
+
+            # 5. Duplicate gen_id rejected
+            _make_manifest_and_evidence(
+                gens=[
+                    {"gen_id": "gen:0", "final_strname": {"utf8": "ALPHA_GDS_TOP"}, "cell_source": {"root": lay_id, "file": "main.lyk", "cell": "build_alpha"}},
+                    {"gen_id": "gen:0", "final_strname": {"utf8": "BETA_GDS_TOP"}, "cell_source": {"root": lay_id, "file": "main.lyk", "cell": "build_beta"}},
+                ]
+            )
+            p_dup_gen = _run_signoff("ALPHA_GDS_TOP", ckt_a, "so-dup-gen")
+            self.assertEqual(p_dup_gen.returncode, 1)
+            self.assertIn("duplicate gen_id", p_dup_gen.stdout.lower())
+
+            # Restore valid manifest
+            _make_manifest_and_evidence()
+
+            # 6. Unrelated interface in lay.yaml rejected
+            _write_lf(
+                lay_dir / "lay.yaml",
+                lay_yaml_valid.replace(ifc_a, ifc_other),
+            )
+            p_bad_ifc = _run_signoff("ALPHA_GDS_TOP", ckt_a, "so-bad-ifc")
+            self.assertEqual(p_bad_ifc.returncode, 1)
+            self.assertIn("interface mismatch", p_bad_ifc.stdout.lower())
+            _write_lf(lay_dir / "lay.yaml", lay_yaml_valid)
+
+            # 7. Mismatched GDS hash rejected
+            gds.write_bytes(b"TAMPERED-GDS-BYTES")
+            p_bad_gds = _run_signoff("ALPHA_GDS_TOP", ckt_a, "so-bad-gds")
+            self.assertEqual(p_bad_gds.returncode, 1)
+            self.assertIn("gds", p_bad_gds.stdout.lower())
+            gds.write_bytes(b"MOCK-DUAL-ROOT-GDS-BYTES-V1")
+
+            # 8. Mismatched layout assembly hash rejected
+            _write_lf(asm_dir / "eval-config.json", '{"tampered": true}\n')
+            p_bad_lay_asm = _run_signoff("ALPHA_GDS_TOP", ckt_a, "so-bad-lay-asm")
+            self.assertEqual(p_bad_lay_asm.returncode, 1)
+            self.assertIn("assembly hash mismatch", p_bad_lay_asm.stdout.lower())
+            _write_lf(asm_dir / "eval-config.json", json.dumps({"schema": "laylark.eval_config", "schema_version": "0.2"}) + "\n")
+
+            # 9. Mismatched circuit assembly written hash rejected
+            p_bad_ckt_asm = _run_signoff("ALPHA_GDS_TOP", ckt_a, "so-bad-ckt-asm", env_extra={"MOCK_BAD_CKT_HASH": "1"})
+            self.assertEqual(p_bad_ckt_asm.returncode, 1)
+            self.assertIn("circuit assembly digest mismatch", p_bad_ckt_asm.stdout.lower())
+
+            # 10. Reusing check-report.json as --replay-evidence rejected
+            p_same_rep = _run_signoff(
+                "ALPHA_GDS_TOP",
+                ckt_a,
+                "so-same-rep",
+                extra_args=["--replay-evidence", str(build_dir / "check-report.json")],
+            )
+            self.assertEqual(p_same_rep.returncode, 1)
+            self.assertIn("distinct offline", p_same_rep.stdout.lower())
+
+    def test_signoff_swapped_capacitor_plates_exposes_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-capswap-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            root.mkdir()
+            pdk_dir = tmp / "pdk_asym"
+            pdk_dir.mkdir()
+
+            lay_id = "lay_" + "c" * 40
+            ckt_id = "ckt_" + "d" * 40
+            ifc_id = "ifc_" + "e" * 40
+
+            lay_dir = root / "toa-lib" / lay_id
+            _write_lf(lay_dir / "toa.yaml", "toa: 1\ntype: lay\ntitle: CapStage\nlicense: MIT\n")
+            _write_lf(
+                lay_dir / "lay.yaml",
+                f"kind: laylark\nlanguage: laylark_0_2\ncells:\n  cap.lyk:cap_stage_gen: {{tech: Tech, ifc: {ifc_id}, ckt: {ckt_id}}}\n",
+            )
+
+            # Frozen sealed circuit: top plate = vin, bottom plate = vout
+            ckt_dir = root / "toa-lib" / ckt_id
+            _write_lf(ckt_dir / "toa.yaml", "toa: 1\ntype: ckt\ntitle: CapStage\nlicense: MIT\n")
+            _write_lf(ckt_dir / "ckt.yaml", f"ifc: {ifc_id}\nsubckt: cap_stage\nform: transistor\nfiles:\n  netlist: [cap_stage.sp]\n")
+            _write_lf(
+                ckt_dir / "cap_stage.sp",
+                ".SUBCKT cap_stage vin vout\nXC1 vin vout / asym_cap_macro w=4u l=4u\n.ENDS cap_stage\n",
+            )
+
+            dmap = root / "verification" / "lvs" / "device_map.json"
+            _write_lf(
+                dmap,
+                json.dumps(
+                    {
+                        "schema": "plain-analog-lvs-device-map/1",
+                        "mappings": {
+                            "asym_cap_macro": {"prefix": "C", "lvs_device": "asym_cap_lvs", "terminals": 2}
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+
+            # Hand-written manual CDL that repeats the layout's swapped capacitor plates (vout vin)
+            manual_swapped_cdl = tmp / "manual_swapped.cdl"
+            _write_lf(
+                manual_swapped_cdl,
+                ".SUBCKT cap_stage vin vout\nXC1 vout vin / asym_cap_macro w=4u l=4u\n.ENDS cap_stage\n",
+            )
+
+            # Checked layout build + replay for GDS whose physical capacitor has SWAPPED plates (vout, vin)
+            build_dir = tmp / "cap_build" / "out"
+            build_dir.mkdir(parents=True)
+            gds = build_dir / "layout.gds"
+            gds.write_bytes(b"CAP-SWAPPED-PLATES:C1:vout:vin")
+            gds_md5 = run_flow._file_md5(gds)
+            gds_sha = run_flow._file_sha256(gds)
+
+            gen_cap = {
+                "gen_id": "gen:0",
+                "final_strname": {"utf8": "CAP_STAGE_LAYOUT"},
+                "cell_source": {"root": lay_id, "file": "cap.lyk", "cell": "cap_stage_gen"},
+            }
+            out_root = {"logical_root_id": "root:0", "gen_id": "gen:0", "final_strname": {"utf8": "CAP_STAGE_LAYOUT"}}
+            _write_lf(
+                build_dir / "structure-manifest.json",
+                json.dumps(
+                    {
+                        "schema": "laylark.structure_manifest",
+                        "gds_md5": gds_md5,
+                        "gds_sha256": gds_sha,
+                        "output_roots": [out_root],
+                        "logical_roots": [out_root],
+                        "generations": [gen_cap],
+                        "masters": [{"final_strname": {"utf8": "CAP_STAGE_LAYOUT"}, "logical_generations": [gen_cap]}],
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            _write_lf(
+                build_dir / "check-evidence.json",
+                json.dumps(
+                    {
+                        "schema": "laylark.check_evidence",
+                        "gds_md5": gds_md5,
+                        "logical_roots": [out_root],
+                        "generations": [{"gen_id": "gen:0"}],
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            ce_md5 = run_flow._file_md5(build_dir / "check-evidence.json")
+            chk_rep = {
+                "schema": "laylark.check_report",
+                "check_level": "full",
+                "completed": True,
+                "tops": [
+                    {
+                        "completed": True,
+                        "check_top": {"logical_root_id": "root:0", "final_strname": {"utf8": "CAP_STAGE_LAYOUT"}},
+                        "inputs_md5": {"gds": gds_md5, "check_evidence": ce_md5},
+                        "summary": {"skipped_subcell_assertions": 0, "state_counts": {"satisfied": 2, "violation": 0, "unchecked": 0, "waived": 0}},
+                    }
+                ],
+            }
+            _write_lf(build_dir / "check-report.json", json.dumps(chk_rep, indent=2) + "\n")
+            _write_lf(build_dir.parent / "replay-report.json", json.dumps(chk_rep, indent=2) + "\n")
+
+            # Mock toa ckt assemble
+            mock_toa_py = tmp / "mock_toa_cap.py"
+            _write_lf(
+                mock_toa_py,
+                "\n".join(
+                    [
+                        "import hashlib, json, sys",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        "out_dir = Path(args[args.index('-o') + 1])",
+                        "out_dir.mkdir(parents=True, exist_ok=True)",
+                        "ckt_dir = Path(args[args.index('assemble') + 1])",
+                        "body = (ckt_dir / 'cap_stage.sp').read_text(encoding='utf-8')",
+                        "top_cdl = out_dir / 'input.cdl'",
+                        "top_cdl.write_text(body, encoding='utf-8', newline='\\n')",
+                        "sha = hashlib.sha256(top_cdl.read_bytes()).hexdigest()",
+                        "run_json = {",
+                        f"  'toa': 'run/1', 'kind': 'circuit', 'inputs': {{'ckt': {ckt_id!r}}}, 'subckt': 'cap_stage',",
+                        f"  'top': 'input.cdl', 'objects': [{{'name': {ckt_id!r}, 'object': {ckt_id!r}}}, {{'name': {ifc_id!r}, 'object': {ifc_id!r}}}],",
+                        "  'written': [{'path': 'input.cdl', 'sha256': sha}],",
+                        "}",
+                        "(out_dir / 'toa-run.json').write_text(json.dumps(run_json, indent=2) + '\\n', encoding='utf-8')",
+                        "print(json.dumps({'kind': 'result', 'ok': True}))",
+                    ]
+                )
+                + "\n",
+            )
+            toa_shim = _make_shim(tmp / "bin", "toa", mock_toa_py)
+
+            # Mock pa-verify LVS engine that checks exact ordered capacitor plate pins (top, bot) vs GDS
+            lvs_calls_log = tmp / "lvs_calls.jsonl"
+            mock_paverify_py = tmp / "mock_paverify_cap.py"
+            _write_lf(
+                mock_paverify_py,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        f"with open({str(lvs_calls_log)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps(args) + '\\n')",
+                        "gds_txt = Path(args[args.index('--gds') + 1]).read_text(encoding='utf-8')",
+                        "sch_txt = Path(args[args.index('--schematic') + 1]).read_text(encoding='utf-8')",
+                        "# Layout GDS physically has C1 top=vout, bot=vin",
+                        "lay_order = tuple(gds_txt.strip().split(':')[2:4])",
+                        "sch_order = None",
+                        "for ln in sch_txt.splitlines():",
+                        "    toks = ln.strip().split()",
+                        "    if toks and toks[0].upper().startswith('C') and 'asym_cap_lvs' in toks:",
+                        "        sch_order = (toks[1], toks[2])",
+                        "matched = (sch_order == lay_order)",
+                        "print(json.dumps({'ok': matched, 'verdict': 'match' if matched else 'mismatch', 'layout_plates': list(lay_order), 'schematic_plates': list(sch_order) if sch_order else None}))",
+                        "sys.exit(0 if matched else 1)",
+                    ]
+                )
+                + "\n",
+            )
+            paverify_shim = _make_shim(tmp / "bin", "pa-verify", mock_paverify_py)
+
+            _write_lf(
+                root / "project.yaml",
+                "\n".join(
+                    [
+                        "schema: plain-analog-project/1",
+                        "name: cap-swap-test",
+                        "title: Cap Swap Test",
+                        "toolchain: {toa: '0.3.3', rnl: '0.7.0', laylark: '0.2'}",
+                        f"pdk: {{id: asym-pdk, maturity: release, path: {pdk_dir.as_posix()}}}",
+                        "execution:",
+                        "  simulator: {backend: ngspice, command: ngspice}",
+                        f"  drc: {{backend: pa-verify, command: {paverify_shim.as_posix()}}}",
+                        f"  lvs: {{backend: pa-verify, command: {paverify_shim.as_posix()}, format: cdl}}",
+                        f"  pex: {{backend: pa-verify, command: {paverify_shim.as_posix()}, mode: rc}}",
+                        "paths: {toa_lib: toa-lib, runs: runs}",
+                    ]
+                )
+                + "\n",
+            )
+
+            # 1. Exploratory direct --schematic (swapped manual CDL) runs, passes falsely, AND is explicitly tagged exploratory
+            p_exp = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--json",
+                    "verify",
+                    "--kind",
+                    "lvs",
+                    "--gds",
+                    str(gds),
+                    "--schematic",
+                    str(manual_swapped_cdl),
+                    "--top",
+                    "CAP_STAGE_LAYOUT",
+                    "--run-id",
+                    "cap-exp-swapped",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_exp.returncode, 0, p_exp.stdout + p_exp.stderr)
+            out_exp = json.loads(p_exp.stdout)
+            self.assertEqual(out_exp["provenance"]["reference_origin"], "direct_schematic_exploratory")
+            self.assertEqual(out_exp["lvs_verdict"], "match")
+
+            # 2. --signoff immediately rejects the manual reference BEFORE running LVS
+            prior_lvs_calls = len(lvs_calls_log.read_text(encoding="utf-8").splitlines())
+            p_rej = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--toa",
+                    str(toa_shim),
+                    "--json",
+                    "verify",
+                    "--signoff",
+                    "--kind",
+                    "lvs",
+                    "--lay",
+                    lay_id,
+                    "--ckt",
+                    ckt_id,
+                    "--gds",
+                    str(gds),
+                    "--schematic",
+                    str(manual_swapped_cdl),
+                    "--top",
+                    "CAP_STAGE_LAYOUT",
+                    "--run-id",
+                    "cap-so-reject-manual",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_rej.returncode, 1)
+            self.assertIn("rejects direct --schematic", p_rej.stdout.lower())
+            self.assertEqual(len(lvs_calls_log.read_text(encoding="utf-8").splitlines()), prior_lvs_calls)
+
+            # 3. --signoff against frozen sealed ckt derives mapped CDL (vin, vout) and EXPOSES the plate swap mismatch!
+            p_so = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--toa",
+                    str(toa_shim),
+                    "--json",
+                    "verify",
+                    "--signoff",
+                    "--kind",
+                    "lvs",
+                    "--lay",
+                    lay_id,
+                    "--ckt",
+                    ckt_id,
+                    "--gds",
+                    str(gds),
+                    "--top",
+                    "CAP_STAGE_LAYOUT",
+                    "--build-dir",
+                    str(build_dir),
+                    "--run-id",
+                    "cap-so-mismatch",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_so.returncode, 1, p_so.stdout + p_so.stderr)
+            out_so = json.loads(p_so.stdout)
+            self.assertEqual(out_so["status"], "failed")
+            self.assertFalse(out_so["ok"])
+            self.assertEqual(out_so["handoff_status"], "local")
+            self.assertEqual(out_so["job_status"], "succeeded")
+            self.assertEqual(out_so["lvs_verdict"], "mismatch")
+            self.assertEqual(out_so["provenance"]["reference_origin"], "sealed_circuit_signoff")
+            self.assertEqual(out_so["lvs"]["layout_plates"], ["vout", "vin"])
+            self.assertEqual(out_so["lvs"]["schematic_plates"], ["vin", "vout"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -85,6 +85,29 @@ def _strip_comment(line: str) -> str:
     return line.rstrip()
 
 
+def _split_yaml_kv(text: str) -> tuple[str, str] | None:
+    """Split a YAML `key: value` pair on the first unquoted ':' followed by whitespace or EOL."""
+    in_single = False
+    in_double = False
+    escaped = False
+    n = len(text)
+    for idx, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == ":" and not in_single and not in_double:
+            if idx + 1 == n or text[idx + 1].isspace():
+                return text[:idx], text[idx + 1 :]
+    return None
+
+
 def _parse_scalar(raw: str) -> Any:
     val = raw.strip()
     if val in ("", "~", "null"):
@@ -112,8 +135,9 @@ def _parse_scalar(raw: str) -> Any:
             return {}
         out: dict[str, Any] = {}
         for part in _split_flow(inner):
-            if ":" in part:
-                k, v = part.split(":", 1)
+            kv = _split_yaml_kv(part)
+            if kv is not None:
+                k, v = kv
                 out[_parse_scalar(k)] = _parse_scalar(v)
         return out
     if re.fullmatch(r"[-+]?(?:0|[1-9][0-9]*)", val):
@@ -182,23 +206,24 @@ def parse_simple_yaml(text: str) -> dict[str, Any]:
                         arr.append(val)
                     else:
                         arr.append(None)
-                elif ":" in rest and not rest.startswith(("{", "[", "'", '"')):
-                    k, v = rest.split(":", 1)
-                    item: dict[str, Any] = {k.strip(): _parse_scalar(v)}
+                elif _split_yaml_kv(rest) is not None and not rest.startswith(("{", "[", "'", '"')):
+                    k, v = _split_yaml_kv(rest)  # type: ignore[misc]
+                    item: dict[str, Any] = {str(_parse_scalar(k)): _parse_scalar(v)}
                     while idx < len(tokens) and tokens[idx][0] > cur_indent:
                         sub_indent, sub_text = tokens[idx]
-                        if ":" not in sub_text:
+                        sub_kv = _split_yaml_kv(sub_text)
+                        if sub_kv is None:
                             break
-                        sk, sv = sub_text.split(":", 1)
+                        sk, sv = sub_kv
                         idx += 1
                         if sv.strip() == "":
                             if idx < len(tokens) and tokens[idx][0] > sub_indent:
                                 sval, idx = parse_block(idx, tokens[idx][0])
-                                item[sk.strip()] = sval
+                                item[str(_parse_scalar(sk))] = sval
                             else:
-                                item[sk.strip()] = None
+                                item[str(_parse_scalar(sk))] = None
                         else:
-                            item[sk.strip()] = _parse_scalar(sv)
+                            item[str(_parse_scalar(sk))] = _parse_scalar(sv)
                     arr.append(item)
                 else:
                     arr.append(_parse_scalar(rest))
@@ -211,9 +236,10 @@ def parse_simple_yaml(text: str) -> dict[str, Any]:
                 break
             if cur_text.startswith("- "):
                 break
-            if ":" not in cur_text:
+            kv = _split_yaml_kv(cur_text)
+            if kv is None:
                 raise ValueError(f"Expected mapping entry, got: {cur_text!r}")
-            k, v = cur_text.split(":", 1)
+            k, v = kv
             key = str(_parse_scalar(k))
             v_strip = v.strip()
             idx += 1

@@ -41,7 +41,28 @@ from check_project import (  # noqa: E402
     resolve_prefix,
 )
 
+CONVERTER_VERSION = "plain-analog-run-flow/1"
 TOA_FILE_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")
+SEALED_LAY_RE = re.compile(r"^lay_[0-9a-f]{40}$")
+SEALED_CKT_RE = re.compile(r"^ckt_[0-9a-f]{40}$")
+SEALED_IFC_RE = re.compile(r"^ifc_[0-9a-f]{40}$")
+SEALED_ANY_RE = re.compile(r"^(?:ifc|ckt|tbn|tpl|evd|adp|doc|lib|lay)_[0-9a-f]{40}$")
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _file_md5(path: Path) -> str:
+    h = hashlib.md5()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 RESERVED_WIN_STEMS = {
     "con",
     "prn",
@@ -241,14 +262,14 @@ def resolve_pdk_maturity(project: dict[str, Any], pdk_dir: Path | None) -> str:
     return "release"
 
 
-def _apply_pdk_maturity_to_eval_config(eval_cfg: Path, pdk_maturity: str) -> None:
-    """Declare maturity='placeholder' on mounted @pdk / @native roots in eval-config.json."""
+def _apply_pdk_maturity_to_eval_config(eval_cfg: Path, pdk_maturity: str) -> Path:
+    """Declare maturity='placeholder' on mounted @pdk / @native roots without mutating eval-config.json."""
     if pdk_maturity != "placeholder" or not eval_cfg.is_file():
-        return
+        return eval_cfg
     cfg = json.loads(eval_cfg.read_text(encoding="utf-8"))
     roots = cfg.get("roots")
     if not isinstance(roots, dict):
-        return
+        return eval_cfg
     pdk_root_ids: set[str] = set()
     for root_spec in roots.values():
         if isinstance(root_spec, dict):
@@ -263,8 +284,12 @@ def _apply_pdk_maturity_to_eval_config(eval_cfg: Path, pdk_maturity: str) -> Non
         if isinstance(target, dict) and target.get("maturity") != "placeholder":
             target["maturity"] = "placeholder"
             changed = True
-    if changed:
-        eval_cfg.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8", newline="\n")
+    if not changed:
+        return eval_cfg
+    # Write a sibling config so TOA's written SHA-256 digest of eval-config.json remains intact
+    placeholder_cfg = eval_cfg.parent / "eval-config.placeholder.json"
+    placeholder_cfg.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return placeholder_cfg
 
 
 def _snippet(text: str, limit: int = 2000) -> str:
@@ -1156,10 +1181,22 @@ def _apply_lvs_device_map(
             out_lines.extend(stub_lines)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8", newline="\n")
+    out_bytes = ("\n".join(out_lines) + "\n").encode("utf-8")
+    out_path.write_bytes(out_bytes)
+    map_schema: str | None = None
+    try:
+        raw_map_obj = json.loads(map_path.read_text(encoding="utf-8"))
+        if isinstance(raw_map_obj, dict) and isinstance(raw_map_obj.get("schema"), str):
+            map_schema = raw_map_obj["schema"]
+    except (json.JSONDecodeError, OSError):
+        pass
     return {
         "device_map": str(map_path),
+        "device_map_sha256": _file_sha256(map_path),
+        "device_map_schema": map_schema,
+        "converter_version": CONVERTER_VERSION,
         "output": str(out_path),
+        "output_sha256": hashlib.sha256(out_bytes).hexdigest(),
         "rewritten_instances": rewritten_total,
         "normalized_spectre_instances": normalized_spectre_total,
         "by_model": by_model,
@@ -2095,7 +2132,7 @@ def cmd_layout(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
     eval_cfg = asm_dir / "eval-config.json"
     pdk_maturity = resolve_pdk_maturity(project, pdk_dir)
     if not args.dry_run:
-        _apply_pdk_maturity_to_eval_config(eval_cfg, pdk_maturity)
+        eval_cfg = _apply_pdk_maturity_to_eval_config(eval_cfg, pdk_maturity)
     use_production = bool(args.production) or (pdk_maturity == "release")
 
     layout_cfg = (project.get("execution") or {}).get("layout") or {}
@@ -2129,6 +2166,7 @@ def cmd_layout(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
     if use_production:
         check_cmd.append("--production")
         build_cmd.append("--production")
+    replay_report_path = run_dir / "replay-report.json"
     assert_cmd = [
         ll,
         "assert",
@@ -2138,6 +2176,8 @@ def cmd_layout(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
         "full",
         "--fail-on",
         "violation,unchecked",
+        "--out",
+        str(replay_report_path),
         "--json",
     ]
     if max_check_work is not None:
@@ -2221,6 +2261,7 @@ def cmd_layout(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
             ok = False
         steps.append(r_step)
 
+    gds_out_path = build_dir / "layout.gds"
     summary = {
         "schema": "plain-analog-layout-summary/1",
         "stage": "layout",
@@ -2228,10 +2269,15 @@ def cmd_layout(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
         "verified": (not args.dry_run) and ok,
         "ok": ok,
         "dry_run": args.dry_run,
+        "layout": lay_dir.name if lay_dir is not None else args.lay,
         "pdk_maturity": pdk_maturity,
         "production": use_production,
         "run_dir": str(run_dir),
-        "gds": str(build_dir / "layout.gds"),
+        "build_dir": str(build_dir),
+        "gds": str(gds_out_path),
+        "gds_sha256": _file_sha256(gds_out_path) if (not args.dry_run and gds_out_path.is_file()) else None,
+        "gds_md5": _file_md5(gds_out_path) if (not args.dry_run and gds_out_path.is_file()) else None,
+        "replay_report": str(replay_report_path) if (not args.dry_run and replay_report_path.is_file()) else None,
         "assert_report": assert_summary,
         "steps": steps,
     }
@@ -2463,19 +2509,745 @@ def _run_pa_verify_pex(
     return "failed", err_result, step
 
 
+def _strname(val: Any) -> str:
+    if isinstance(val, dict) and isinstance(val.get("utf8"), str):
+        return val["utf8"]
+    if isinstance(val, str):
+        return val
+    return ""
+
+
+def _load_laylark_check_report(path: Path) -> dict[str, Any]:
+    raw_text = path.read_text(encoding="utf-8")
+    parsed = _parse_json_maybe(raw_text)
+    if isinstance(parsed, dict):
+        if parsed.get("schema") == "plain-analog-layout-summary/1":
+            rep = parsed.get("assert_report")
+            if isinstance(rep, dict):
+                return rep
+            raise ValueError(f"Layout summary {path} does not contain a valid offline assert_report.")
+        if isinstance(parsed.get("report"), dict):
+            return parsed["report"]
+        return parsed
+    # Support JSON Lines captured from `laylark assert --json`
+    for line in reversed(raw_text.splitlines()):
+        rec = _parse_json_maybe(line)
+        if isinstance(rec, dict) and isinstance(rec.get("report"), dict):
+            return rec["report"]
+    raise ValueError(f"Unable to parse Laylark check report JSON from {path}")
+
+
+def _validate_laylark_check_report(
+    report: dict[str, Any],
+    *,
+    label: str,
+    selected_root_id: str,
+    selected_top: str,
+    gds_md5: str,
+    gds_sha256: str,
+    ce_md5: str,
+) -> dict[str, Any]:
+    if report.get("completed") is not True:
+        raise ValueError(f"Signoff {label} is incomplete (completed={report.get('completed')!r}).")
+    check_level = report.get("check_level")
+    if check_level is not None and str(check_level).strip().lower() != "full":
+        raise ValueError(f"Signoff {label} must use check_level='full', got {check_level!r}.")
+    tops = report.get("tops")
+    if not isinstance(tops, list) or not tops:
+        raise ValueError(f"Signoff {label} contains no checked tops.")
+
+    matched_tops: list[dict[str, Any]] = []
+    for top_rec in tops:
+        if not isinstance(top_rec, dict):
+            continue
+        ct = top_rec.get("check_top") or {}
+        if not isinstance(ct, dict):
+            continue
+        ct_root = str(ct.get("logical_root_id") or "").strip()
+        ct_name = _strname(ct.get("final_strname"))
+        if ct_root == selected_root_id and (not ct_name or ct_name == selected_top):
+            matched_tops.append(top_rec)
+    if len(matched_tops) != 1:
+        raise ValueError(
+            f"Signoff {label} must contain exactly 1 checked top for {selected_root_id} ('{selected_top}'), "
+            f"found {len(matched_tops)}."
+        )
+    top_rec = matched_tops[0]
+    if top_rec.get("completed") is not True:
+        raise ValueError(f"Signoff {label} top '{selected_top}' is incomplete.")
+    summary_obj = top_rec.get("summary")
+    if not isinstance(summary_obj, dict):
+        raise ValueError(f"Signoff {label} top '{selected_top}' missing summary.")
+    counts = summary_obj.get("state_counts")
+    if not isinstance(counts, dict):
+        raise ValueError(f"Signoff {label} top '{selected_top}' missing summary.state_counts.")
+    if "violation" not in counts or "unchecked" not in counts:
+        raise ValueError(f"Signoff {label} top '{selected_top}' missing violation/unchecked counts.")
+    violations = int(counts["violation"])
+    unchecked = int(counts["unchecked"])
+    skipped_subcells = int(summary_obj.get("skipped_subcell_assertions", 0))
+    if violations != 0 or unchecked != 0 or skipped_subcells != 0:
+        raise ValueError(
+            f"Signoff {label} failed for '{selected_top}': "
+            f"violations={violations}, unchecked={unchecked}, skipped_subcell_assertions={skipped_subcells}."
+        )
+
+    inputs_md5 = top_rec.get("inputs_md5")
+    if isinstance(inputs_md5, dict):
+        if inputs_md5.get("gds") is not None and str(inputs_md5["gds"]).lower() != gds_md5.lower():
+            raise ValueError(
+                f"Signoff {label} GDS MD5 mismatch: report={inputs_md5['gds']} vs actual={gds_md5}."
+            )
+        if inputs_md5.get("gds_sha256") is not None and str(inputs_md5["gds_sha256"]).lower() != gds_sha256.lower():
+            raise ValueError(
+                f"Signoff {label} GDS SHA-256 mismatch: report={inputs_md5['gds_sha256']} vs actual={gds_sha256}."
+            )
+        if inputs_md5.get("check_evidence") is not None and str(inputs_md5["check_evidence"]).lower() != ce_md5.lower():
+            raise ValueError(
+                f"Signoff {label} check-evidence MD5 mismatch: report={inputs_md5['check_evidence']} vs actual={ce_md5}."
+            )
+    return {
+        "completed": True,
+        "check_level": str(check_level or "full"),
+        "logical_root_id": selected_root_id,
+        "satisfied": int(counts.get("satisfied", 0)),
+        "violation": violations,
+        "unchecked": unchecked,
+        "waived": int(counts.get("waived", 0)),
+    }
+
+
+def _verify_gds_digests(doc: dict[str, Any], label: str, gds_md5: str, gds_sha256: str) -> None:
+    has_any = False
+    if doc.get("gds_sha256") is not None:
+        has_any = True
+        if str(doc["gds_sha256"]).strip().lower() != gds_sha256.lower():
+            raise ValueError(
+                f"Signoff GDS SHA-256 mismatch in {label}: expected {doc['gds_sha256']}, actual {gds_sha256}."
+            )
+    if doc.get("gds_md5") is not None:
+        has_any = True
+        if str(doc["gds_md5"]).strip().lower() != gds_md5.lower():
+            raise ValueError(
+                f"Signoff GDS MD5 mismatch in {label}: expected {doc['gds_md5']}, actual {gds_md5}."
+            )
+    if not has_any:
+        raise ValueError(f"Signoff {label} missing gds_md5/gds_sha256 digest.")
+
+
+def _validate_assembled_ckt_run(
+    ckt_out: Path, ckt_id: str, expected_subckt: str | None = None
+) -> dict[str, Any]:
+    """Validate assembled TOA circuit `toa-run.json` inputs, sealed objects, and written file SHA-256 digests."""
+    run_json_path = ckt_out / "toa-run.json"
+    if not run_json_path.is_file():
+        raise ValueError(f"Signoff circuit assembly missing toa-run.json in {ckt_out}.")
+    run_data = json.loads(run_json_path.read_text(encoding="utf-8"))
+    if run_data.get("kind") != "circuit":
+        raise ValueError(f"Signoff circuit assembly kind must be 'circuit', got {run_data.get('kind')!r}.")
+    inputs_obj = run_data.get("inputs")
+    if isinstance(inputs_obj, dict) and inputs_obj.get("ckt") is not None:
+        if str(inputs_obj["ckt"]).strip() != ckt_id:
+            raise ValueError(
+                f"Signoff circuit assembly input mismatch: toa-run.json has {inputs_obj['ckt']!r}, expected {ckt_id!r}."
+            )
+    if expected_subckt and run_data.get("subckt") and str(run_data["subckt"]).strip() != expected_subckt:
+        raise ValueError(
+            f"Signoff circuit assembly subckt mismatch: toa-run.json has {run_data['subckt']!r}, expected {expected_subckt!r}."
+        )
+    for obj in run_data.get("objects") or []:
+        obj_name = str(obj.get("object") if isinstance(obj, dict) else obj).strip()
+        if not obj_name or not SEALED_ANY_RE.fullmatch(obj_name):
+            raise ValueError(f"Signoff circuit assembly contains unsealed object reference: {obj_name!r}.")
+    written = run_data.get("written")
+    if not isinstance(written, list) or not written:
+        raise ValueError("Signoff circuit assembly toa-run.json missing 'written' file digests.")
+    for item in written:
+        if not isinstance(item, dict) or not item.get("path") or not item.get("sha256"):
+            raise ValueError(f"Signoff circuit assembly invalid written entry: {item!r}.")
+        rel_p = Path(str(item["path"]))
+        fpath = rel_p if rel_p.is_absolute() else (ckt_out / rel_p).resolve()
+        if not fpath.is_file():
+            raise ValueError(f"Signoff circuit assembly missing written file: {item['path']}.")
+        actual_sha = _file_sha256(fpath)
+        if actual_sha.lower() != str(item["sha256"]).strip().lower():
+            raise ValueError(
+                f"Signoff circuit assembly digest mismatch for {item['path']}: "
+                f"expected {item['sha256']}, actual {actual_sha}."
+            )
+    return run_data
+
+
+def _resolve_sealed_object(
+    root: Path, lib_dir: Path, ref: str, pattern: re.Pattern[str], kind_label: str
+) -> tuple[str, Path]:
+    cand = Path(ref).expanduser()
+    if cand.is_dir():
+        obj_dir = cand.resolve()
+    else:
+        found = _resolve_toa_object_dir(root, lib_dir, ref)
+        if found is None:
+            raise ValueError(f"Signoff sealed {kind_label} object not found: {ref!r}.")
+        obj_dir = found.resolve()
+    obj_id = obj_dir.name
+    if not pattern.fullmatch(obj_id):
+        raise ValueError(
+            f"Signoff requires a sealed {kind_label}_<40-hex> object, got {obj_id!r} (drafts are rejected)."
+        )
+    if not (obj_dir / "toa.yaml").is_file() or not (obj_dir / f"{kind_label}.yaml").is_file():
+        raise ValueError(f"Signoff {kind_label} object {obj_id} missing toa.yaml or {kind_label}.yaml.")
+    return obj_id, obj_dir
+
+
+def _verify_signoff_provenance(
+    *,
+    root: Path,
+    lib_dir: Path,
+    args: argparse.Namespace,
+    gds_path: Path,
+) -> dict[str, Any]:
+    """Enforce strict --signoff provenance binding GDS, selected top root, sealed lay, and sealed ckt/ifc."""
+    if getattr(args, "schematic", None):
+        raise ValueError(
+            "--signoff rejects direct --schematic references; supply sealed --ckt <ckt_40hex> and --lay <lay_40hex>."
+        )
+    if not getattr(args, "lay", None):
+        raise ValueError("--signoff requires sealed --lay / --layout <lay_40hex>.")
+    if not getattr(args, "ckt", None):
+        raise ValueError("--signoff requires sealed --ckt <ckt_40hex>.")
+    if not getattr(args, "top", None) or not str(args.top).strip():
+        raise ValueError("--signoff requires explicit --top <gds_top_cell>.")
+    if not gds_path.is_file():
+        raise FileNotFoundError(f"Signoff GDS file not found: {gds_path}")
+
+    selected_top = str(args.top).strip()
+    lay_id, lay_dir = _resolve_sealed_object(root, lib_dir, str(args.lay), SEALED_LAY_RE, "lay")
+    ckt_id, ckt_dir = _resolve_sealed_object(root, lib_dir, str(args.ckt), SEALED_CKT_RE, "ckt")
+
+    ckt_meta = parse_simple_yaml((ckt_dir / "ckt.yaml").read_text(encoding="utf-8"))
+    ckt_ifc = str(ckt_meta.get("ifc") or "").strip()
+    if not SEALED_IFC_RE.fullmatch(ckt_ifc):
+        raise ValueError(f"Signoff circuit {ckt_id}/ckt.yaml must bind a sealed ifc_<40-hex>, got {ckt_ifc!r}.")
+    ckt_subckt = str(ckt_meta.get("subckt") or "").strip()
+    if not ckt_subckt:
+        raise ValueError(f"Signoff circuit {ckt_id}/ckt.yaml missing 'subckt'.")
+    if getattr(args, "subckt", None) and str(args.subckt).strip() != ckt_subckt:
+        raise ValueError(
+            f"Signoff --subckt {args.subckt!r} disagrees with {ckt_id}/ckt.yaml subckt {ckt_subckt!r}."
+        )
+
+    lay_meta = parse_simple_yaml((lay_dir / "lay.yaml").read_text(encoding="utf-8"))
+    lay_cells = lay_meta.get("cells")
+    if not isinstance(lay_cells, dict) or not lay_cells:
+        raise ValueError(f"Signoff layout {lay_id}/lay.yaml missing 'cells' declarations.")
+
+    build_dir = Path(args.build_dir).expanduser().resolve() if getattr(args, "build_dir", None) else gds_path.parent
+    sm_path = build_dir / "structure-manifest.json"
+    ce_path = build_dir / "check-evidence.json"
+    cr_path = build_dir / "check-report.json"
+    for req_label, req_path in (
+        ("structure-manifest.json", sm_path),
+        ("check-evidence.json", ce_path),
+        ("check-report.json", cr_path),
+    ):
+        if not req_path.is_file():
+            raise ValueError(f"Signoff requires checked Laylark build artifact {req_label} in {build_dir}.")
+
+    replay_path: Path | None = None
+    if getattr(args, "replay_evidence", None):
+        replay_path = Path(args.replay_evidence).expanduser().resolve()
+        if not replay_path.is_file():
+            raise ValueError(f"Signoff --replay-evidence file not found: {replay_path}")
+    else:
+        for cand in (
+            build_dir / "replay-report.json",
+            build_dir / "assert-report.json",
+            build_dir.parent / "replay-report.json",
+            build_dir.parent / "assert-report.json",
+            build_dir.parent / "layout-summary.json",
+        ):
+            if cand.is_file():
+                replay_path = cand.resolve()
+                break
+    if replay_path is None:
+        raise ValueError(
+            f"Signoff requires offline `laylark assert` replay evidence (--replay-evidence or sibling replay-report.json near {build_dir})."
+        )
+    if _same_path(replay_path, cr_path):
+        raise ValueError("Signoff --replay-evidence must be a distinct offline `laylark assert` replay report, not check-report.json.")
+
+    gds_sha256 = _file_sha256(gds_path)
+    gds_md5 = _file_md5(gds_path)
+    ce_md5 = _file_md5(ce_path)
+    sm_md5 = _file_md5(sm_path)
+
+    sm = json.loads(sm_path.read_text(encoding="utf-8"))
+    ce = json.loads(ce_path.read_text(encoding="utf-8"))
+    _verify_gds_digests(sm, "structure-manifest.json", gds_md5, gds_sha256)
+    _verify_gds_digests(ce, "check-evidence.json", gds_md5, gds_sha256)
+
+    # Cross-check optional eval-report.json, delivery-manifest.public.json, and layout-summary.json digests
+    eval_rep_path = build_dir / "eval-report.json"
+    if eval_rep_path.is_file():
+        eval_rep = json.loads(eval_rep_path.read_text(encoding="utf-8"))
+        if eval_rep.get("completed") is not True:
+            raise ValueError("Signoff eval-report.json is incomplete.")
+        outs = eval_rep.get("outputs") or {}
+        if isinstance(outs, dict):
+            if outs.get("gds_md5") is not None and str(outs["gds_md5"]).lower() != gds_md5.lower():
+                raise ValueError(f"Signoff eval-report.json gds_md5 mismatch: {outs['gds_md5']} vs {gds_md5}.")
+            if outs.get("gds_sha256") is not None and str(outs["gds_sha256"]).lower() != gds_sha256.lower():
+                raise ValueError(f"Signoff eval-report.json gds_sha256 mismatch: {outs['gds_sha256']} vs {gds_sha256}.")
+            if outs.get("check_evidence_md5") is not None and str(outs["check_evidence_md5"]).lower() != ce_md5.lower():
+                raise ValueError(
+                    f"Signoff eval-report.json check_evidence_md5 mismatch: {outs['check_evidence_md5']} vs {ce_md5}."
+                )
+            if (
+                outs.get("structure_manifest_md5") is not None
+                and str(outs["structure_manifest_md5"]).lower() != sm_md5.lower()
+            ):
+                raise ValueError(
+                    f"Signoff eval-report.json structure_manifest_md5 mismatch: {outs['structure_manifest_md5']} vs {sm_md5}."
+                )
+
+    for deliv_cand in (build_dir / "delivery-manifest.public.json", build_dir.parent / "layout-summary.json"):
+        if not deliv_cand.is_file():
+            continue
+        d_obj = json.loads(deliv_cand.read_text(encoding="utf-8"))
+        if not isinstance(d_obj, dict):
+            continue
+        rec_sha = d_obj.get("gds_sha256")
+        if rec_sha is None and isinstance(d_obj.get("outputs"), dict):
+            gds_ent = d_obj["outputs"].get("layout.gds") or d_obj["outputs"].get(gds_path.name)
+            if isinstance(gds_ent, dict):
+                rec_sha = gds_ent.get("sha256")
+        if rec_sha is not None and str(rec_sha).strip().lower() != gds_sha256.lower():
+            raise ValueError(
+                f"Signoff GDS SHA-256 mismatch in {deliv_cand.name}: expected {rec_sha}, actual {gds_sha256}."
+            )
+
+    # Verify toa lay assemble `toa-run.json` assembly hashes when supplied or co-located
+    lay_run_dir: Path | None = None
+    lay_run_data: dict[str, Any] | None = None
+    if getattr(args, "lay_run", None):
+        lay_run_dir = Path(args.lay_run).expanduser().resolve()
+        if not (lay_run_dir / "toa-run.json").is_file():
+            raise ValueError(f"Signoff --lay-run directory missing toa-run.json: {lay_run_dir}")
+    elif (build_dir.parent / "assemble" / "toa-run.json").is_file():
+        lay_run_dir = (build_dir.parent / "assemble").resolve()
+    if lay_run_dir is not None:
+        lay_run_data = json.loads((lay_run_dir / "toa-run.json").read_text(encoding="utf-8"))
+        if lay_run_data.get("kind") != "layout":
+            raise ValueError(f"Signoff layout assembly kind must be 'layout', got {lay_run_data.get('kind')!r}.")
+        if lay_run_data.get("draft") is True:
+            raise ValueError("Signoff rejects draft layout assembly (toa-run.json has draft=true).")
+        if str(lay_run_data.get("target") or "").strip() != lay_id:
+            raise ValueError(
+                f"Signoff layout assembly target mismatch: toa-run.json has {lay_run_data.get('target')!r}, expected {lay_id!r}."
+            )
+        written_lay = lay_run_data.get("written")
+        if not isinstance(written_lay, list) or not written_lay:
+            raise ValueError("Signoff layout assembly toa-run.json missing 'written' file digests.")
+        for item in written_lay:
+            if not isinstance(item, dict) or not item.get("path") or not item.get("sha256"):
+                raise ValueError(f"Signoff layout assembly invalid written entry: {item!r}.")
+            rel_p = Path(str(item["path"]))
+            fpath = rel_p if rel_p.is_absolute() else (lay_run_dir / rel_p).resolve()
+            if not fpath.is_file():
+                raise ValueError(f"Signoff layout assembly missing written file: {item['path']}.")
+            actual_sha = _file_sha256(fpath)
+            if actual_sha.lower() != str(item["sha256"]).strip().lower():
+                raise ValueError(
+                    f"Signoff layout assembly hash mismatch for {item['path']}: "
+                    f"expected {item['sha256']}, actual {actual_sha}."
+                )
+        for cov in lay_run_data.get("input_coverage") or []:
+            if not isinstance(cov, dict) or cov.get("status") != "sealed" or not cov.get("sha256"):
+                continue
+            if cov.get("root") == lay_id and cov.get("rel"):
+                src_f = lay_dir / "src" / str(cov["rel"])
+                if not src_f.is_file() or _file_sha256(src_f).lower() != str(cov["sha256"]).lower():
+                    raise ValueError(f"Signoff layout source hash mismatch for {lay_id}/src/{cov['rel']}.")
+            elif cov.get("owner") == ckt_id and cov.get("rel"):
+                ckt_f = ckt_dir / str(cov["rel"])
+                if not ckt_f.is_file() or _file_sha256(ckt_f).lower() != str(cov["sha256"]).lower():
+                    raise ValueError(f"Signoff circuit source hash mismatch for {ckt_id}/{cov['rel']}.")
+
+    # Exact selected-root binding in multi-root manifests:
+    # selected --top -> output_roots -> logical_roots (manifest + evidence) -> generations -> masters -> cell_source -> lay.yaml
+    sm_gens = sm.get("generations")
+    if not isinstance(sm_gens, list) or not sm_gens:
+        raise ValueError("Signoff structure-manifest.json missing 'generations'.")
+    gen_by_id: dict[str, dict[str, Any]] = {}
+    for g_ent in sm_gens:
+        if not isinstance(g_ent, dict):
+            raise ValueError("Signoff structure-manifest.json contains malformed generation record.")
+        gid = str(g_ent.get("gen_id") or "").strip()
+        if not gid:
+            raise ValueError("Signoff structure-manifest.json generation missing 'gen_id'.")
+        if gid in gen_by_id:
+            raise ValueError(f"Signoff structure-manifest.json contains duplicate gen_id {gid!r}.")
+        gen_by_id[gid] = g_ent
+
+    ce_gens = ce.get("generations")
+    if isinstance(ce_gens, list):
+        ce_gen_ids: set[str] = set()
+        for cg in ce_gens:
+            if not isinstance(cg, dict):
+                continue
+            cgid = str(cg.get("gen_id") or "").strip()
+            if not cgid:
+                raise ValueError("Signoff check-evidence.json generation missing 'gen_id'.")
+            if cgid in ce_gen_ids:
+                raise ValueError(f"Signoff check-evidence.json contains duplicate gen_id {cgid!r}.")
+            ce_gen_ids.add(cgid)
+
+    output_roots = sm.get("output_roots")
+    if not isinstance(output_roots, list) or not output_roots:
+        raise ValueError("Signoff structure-manifest.json missing 'output_roots'.")
+    matched_out_roots = [r for r in output_roots if isinstance(r, dict) and _strname(r.get("final_strname")) == selected_top]
+    if len(matched_out_roots) != 1:
+        raise ValueError(
+            f"Signoff selected --top '{selected_top}' must match exactly 1 output_root in structure-manifest.json, "
+            f"found {len(matched_out_roots)}."
+        )
+    out_root = matched_out_roots[0]
+    selected_root_id = str(out_root.get("logical_root_id") or "").strip()
+    selected_gen_id = str(out_root.get("gen_id") or "").strip()
+    if not selected_root_id or not selected_gen_id:
+        raise ValueError(
+            f"Signoff output_root '{selected_top}' missing logical_root_id ({selected_root_id!r}) or gen_id ({selected_gen_id!r})."
+        )
+
+    for lr_label, lr_list in (
+        ("structure-manifest.json", sm.get("logical_roots")),
+        ("check-evidence.json", ce.get("logical_roots")),
+    ):
+        if not isinstance(lr_list, list) or not lr_list:
+            raise ValueError(f"Signoff {lr_label} missing 'logical_roots'.")
+        matched_lr = [
+            lr for lr in lr_list if isinstance(lr, dict) and str(lr.get("logical_root_id") or "").strip() == selected_root_id
+        ]
+        if len(matched_lr) != 1:
+            raise ValueError(
+                f"Signoff {lr_label} must contain exactly 1 logical_root for {selected_root_id!r}, found {len(matched_lr)}."
+            )
+        lr_entry = matched_lr[0]
+        if _strname(lr_entry.get("final_strname")) != selected_top:
+            raise ValueError(
+                f"Signoff {lr_label} logical_root {selected_root_id} final_strname "
+                f"{_strname(lr_entry.get('final_strname'))!r} != selected --top {selected_top!r}."
+            )
+        if str(lr_entry.get("gen_id") or "").strip() != selected_gen_id:
+            raise ValueError(
+                f"Signoff {lr_label} logical_root {selected_root_id} gen_id "
+                f"{lr_entry.get('gen_id')!r} != output_root gen_id {selected_gen_id!r}."
+            )
+
+    gen_entry = gen_by_id.get(selected_gen_id)
+    if gen_entry is None:
+        raise ValueError(
+            f"Signoff selected --top '{selected_top}' references unknown gen_id {selected_gen_id!r}."
+        )
+    if _strname(gen_entry.get("final_strname")) != selected_top:
+        raise ValueError(
+            f"Signoff generation {selected_gen_id} final_strname {_strname(gen_entry.get('final_strname'))!r} "
+            f"!= selected --top {selected_top!r}."
+        )
+
+    masters = sm.get("masters")
+    if not isinstance(masters, list) or not masters:
+        raise ValueError("Signoff structure-manifest.json missing 'masters'.")
+    matched_masters = [m for m in masters if isinstance(m, dict) and _strname(m.get("final_strname")) == selected_top]
+    if len(matched_masters) != 1:
+        raise ValueError(
+            f"Signoff selected --top '{selected_top}' must match exactly 1 master in structure-manifest.json, "
+            f"found {len(matched_masters)}."
+        )
+    master_entry = matched_masters[0]
+    m_gens = master_entry.get("logical_generations")
+    if not isinstance(m_gens, list) or not m_gens:
+        raise ValueError(f"Signoff master '{selected_top}' missing 'logical_generations'.")
+    seen_mg_ids: set[str] = set()
+    matched_m_gen: dict[str, Any] | None = None
+    distinct_master_sources: set[tuple[str, str, str]] = set()
+    for mg in m_gens:
+        if not isinstance(mg, dict):
+            raise ValueError(f"Signoff master '{selected_top}' contains malformed logical_generation.")
+        mgid = str(mg.get("gen_id") or "").strip()
+        if not mgid:
+            raise ValueError(f"Signoff master '{selected_top}' logical_generation missing 'gen_id'.")
+        if mgid in seen_mg_ids:
+            raise ValueError(f"Signoff master '{selected_top}' contains duplicate gen_id {mgid!r}.")
+        seen_mg_ids.add(mgid)
+        mcs = mg.get("cell_source")
+        if isinstance(mcs, dict):
+            distinct_master_sources.add(
+                (str(mcs.get("root") or "").strip(), str(mcs.get("file") or "").strip(), str(mcs.get("cell") or "").strip())
+            )
+        if mgid == selected_gen_id:
+            matched_m_gen = mg
+    if matched_m_gen is None:
+        raise ValueError(
+            f"Signoff master '{selected_top}' does not contain selected gen_id {selected_gen_id!r}."
+        )
+    if len(distinct_master_sources) != 1:
+        raise ValueError(
+            f"Signoff master '{selected_top}' merges multiple distinct source cells: {sorted(distinct_master_sources)}."
+        )
+
+    gen_cs = gen_entry.get("cell_source")
+    master_cs = matched_m_gen.get("cell_source")
+    if not isinstance(gen_cs, dict) or not isinstance(master_cs, dict):
+        raise ValueError(f"Signoff generation {selected_gen_id} missing 'cell_source'.")
+    cs_tuple_gen = (
+        str(gen_cs.get("root") or "").strip(),
+        str(gen_cs.get("file") or "").strip(),
+        str(gen_cs.get("cell") or "").strip(),
+    )
+    cs_tuple_master = (
+        str(master_cs.get("root") or "").strip(),
+        str(master_cs.get("file") or "").strip(),
+        str(master_cs.get("cell") or "").strip(),
+    )
+    if not all(cs_tuple_gen) or cs_tuple_gen != cs_tuple_master:
+        raise ValueError(
+            f"Signoff cell_source mismatch between generation {cs_tuple_gen} and master {cs_tuple_master}."
+        )
+    src_root, src_file, src_cell = cs_tuple_gen
+    if src_root != lay_id:
+        raise ValueError(
+            f"Signoff selected --top '{selected_top}' came from root {src_root!r}, expected sealed layout {lay_id!r}."
+        )
+
+    source_cell_key = f"{src_file}:{src_cell}"
+    cell_decl = lay_cells.get(source_cell_key)
+    if not isinstance(cell_decl, dict):
+        raise ValueError(
+            f"Signoff source cell {source_cell_key!r} (resolved from --top '{selected_top}') "
+            f"not declared in {lay_id}/lay.yaml cells."
+        )
+    decl_ckt = str(cell_decl.get("ckt") or "").strip()
+    decl_ifc = str(cell_decl.get("ifc") or "").strip()
+    if decl_ckt != ckt_id:
+        raise ValueError(
+            f"Signoff circuit mismatch for selected top '{selected_top}' ({source_cell_key}): "
+            f"lay.yaml declares ckt={decl_ckt!r}, requested --ckt={ckt_id!r}."
+        )
+    if decl_ifc != ckt_ifc:
+        raise ValueError(
+            f"Signoff interface mismatch for selected top '{selected_top}' ({source_cell_key}): "
+            f"lay.yaml declares ifc={decl_ifc!r}, {ckt_id}/ckt.yaml declares ifc={ckt_ifc!r}."
+        )
+
+    # Verify optional top_netlist_binding consistency with sealed ckt
+    tnb = out_root.get("top_netlist_binding")
+    if isinstance(tnb, dict):
+        if tnb.get("subckt") and str(tnb["subckt"]).strip() != ckt_subckt:
+            raise ValueError(
+                f"Signoff top_netlist_binding subckt {tnb['subckt']!r} != {ckt_id}/ckt.yaml subckt {ckt_subckt!r}."
+            )
+        nl_name = str(tnb.get("netlist_name") or "").strip()
+        if nl_name and lay_run_data is not None:
+            eff_nls = (lay_run_data.get("netlists") or {}).get("effective") or {}
+            if nl_name in eff_nls and str(eff_nls[nl_name]).strip() != ckt_id:
+                raise ValueError(
+                    f"Signoff layout assembly bound logical netlist {nl_name!r} to {eff_nls[nl_name]!r}, expected {ckt_id!r}."
+                )
+        if nl_name:
+            src_nls = (ce.get("source_inputs") or {}).get("netlists") or []
+            ckt_slug = ckt_id.replace("_", "-")
+            for nl_rec in src_nls:
+                if not isinstance(nl_rec, dict) or nl_rec.get("logical_name") != nl_name:
+                    continue
+                for nf in nl_rec.get("files") or []:
+                    if not isinstance(nf, dict) or not nf.get("rel_path") or not nf.get("md5"):
+                        continue
+                    rp = str(nf["rel_path"]).replace("\\", "/")
+                    prefix_slug = f"src/{ckt_slug}/"
+                    if rp.startswith(prefix_slug):
+                        leaf = ckt_dir / rp[len(prefix_slug) :]
+                        if not leaf.is_file() or _file_md5(leaf).lower() != str(nf["md5"]).lower():
+                            raise ValueError(
+                                f"Signoff check-evidence netlist hash mismatch for {ckt_id}/{rp[len(prefix_slug):]}."
+                            )
+
+    # Validate BOTH checked build report AND offline laylark assert replay report
+    build_report_obj = _load_laylark_check_report(cr_path)
+    replay_report_obj = _load_laylark_check_report(replay_path)
+    build_check_audit = _validate_laylark_check_report(
+        build_report_obj,
+        label="checked build report (check-report.json)",
+        selected_root_id=selected_root_id,
+        selected_top=selected_top,
+        gds_md5=gds_md5,
+        gds_sha256=gds_sha256,
+        ce_md5=ce_md5,
+    )
+    replay_check_audit = _validate_laylark_check_report(
+        replay_report_obj,
+        label=f"offline replay report ({replay_path.name})",
+        selected_root_id=selected_root_id,
+        selected_top=selected_top,
+        gds_md5=gds_md5,
+        gds_sha256=gds_sha256,
+        ce_md5=ce_md5,
+    )
+
+    return {
+        "layout": lay_id,
+        "layout_dir": lay_dir,
+        "circuit": ckt_id,
+        "circuit_dir": ckt_dir,
+        "interface": ckt_ifc,
+        "subckt": ckt_subckt,
+        "top": selected_top,
+        "source_cell": source_cell_key,
+        "logical_root_id": selected_root_id,
+        "gen_id": selected_gen_id,
+        "gds_sha256": gds_sha256,
+        "gds_md5": gds_md5,
+        "build_dir": str(build_dir),
+        "build_check_report": str(cr_path),
+        "replay_check_report": str(replay_path),
+        "build_check": build_check_audit,
+        "replay_check": replay_check_audit,
+    }
+
+
+def _classify_stage_statuses(
+    result: Any,
+    stage_status: str | None,
+    *,
+    backend: str,
+    submitted: bool,
+    dry_run: bool,
+    is_lvs: bool = False,
+) -> dict[str, str]:
+    """Produce separate `handoff_status`, `job_status`, and (for LVS) `lvs_verdict` fields."""
+    if stage_status is None:
+        out: dict[str, str] = {"handoff_status": "not_run", "job_status": "not_run"}
+        if is_lvs:
+            out["lvs_verdict"] = "not_run"
+        return out
+
+    if dry_run or stage_status == "dry_run":
+        out = {"handoff_status": "created", "job_status": "not_run"}
+        if is_lvs:
+            out["lvs_verdict"] = "not_run"
+        return out
+
+    res_dict = result if isinstance(result, dict) else {}
+    if backend == "seancer":
+        if submitted:
+            handoff_status = "submitted"
+            state_low = str(res_dict.get("state") or "").strip().lower()
+            verdict_low = str(res_dict.get("verdict") or "").strip().lower()
+            if stage_status == "handoff" or res_dict.get("returncode") == 4:
+                job_status = "queued_or_running"
+                lvs_verdict = "pending"
+            elif stage_status == "verified":
+                job_status = "succeeded"
+                lvs_verdict = "match"
+            else:
+                if state_low == "succeeded" and verdict_low in ("fail", "failed", "mismatch", "incorrect", "not_compared"):
+                    job_status = "succeeded"
+                    lvs_verdict = "not_compared" if verdict_low == "not_compared" else "mismatch"
+                else:
+                    job_status = "failed"
+                    lvs_verdict = (
+                        "mismatch"
+                        if verdict_low in ("fail", "failed", "mismatch", "incorrect")
+                        else "not_compared"
+                    )
+        else:
+            handoff_status = "created"
+            job_status = "not_run"
+            lvs_verdict = "not_run"
+    elif backend in ("pa-verify", "klayout"):
+        handoff_status = "local"
+        if stage_status == "verified":
+            job_status = "succeeded"
+            lvs_verdict = "match"
+        elif stage_status == "unchecked":
+            job_status = "succeeded"
+            lvs_verdict = "not_compared"
+        else:
+            # Distinguish structured LVS comparison mismatch from tool execution crash
+            verdict_low = str(res_dict.get("verdict") or "").strip().lower()
+            has_structured_lvs = (
+                is_lvs
+                and isinstance(result, dict)
+                and (
+                    verdict_low in ("fail", "failed", "mismatch", "incorrect", "not_compared")
+                    or "matched" in res_dict
+                    or "mismatches" in res_dict
+                    or "devices" in res_dict
+                    or "nets" in res_dict
+                    or res_dict.get("ok") is False
+                    and "error" not in res_dict
+                )
+            )
+            if has_structured_lvs:
+                job_status = "succeeded"
+                lvs_verdict = "not_compared" if verdict_low == "not_compared" else "mismatch"
+            else:
+                job_status = "failed"
+                lvs_verdict = "not_compared"
+    else:
+        handoff_status = "created"
+        job_status = "not_run"
+        lvs_verdict = "not_run"
+
+    out = {"handoff_status": handoff_status, "job_status": job_status}
+    if is_lvs:
+        out["lvs_verdict"] = lvs_verdict
+    return out
+
+
 def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], prefix: str | None) -> dict[str, Any]:
     pdk_dir = resolve_pdk_dir(root, project, args.pdk_path, prefix)
-    run_dir = make_run_dir(root, project, "verify", args.run_id)
+    lib_dir = (root / (args.lib or (project.get("paths") or {}).get("toa_lib") or "toa-lib")).resolve()
     exe = project.get("execution") or {}
+    gds_path = Path(args.gds).resolve()
+
+    signoff_mode = bool(getattr(args, "signoff", False))
+    signoff_ctx: dict[str, Any] | None = None
+    if signoff_mode:
+        if args.dry_run:
+            raise ValueError("--signoff cannot be combined with --dry-run; real checked artifacts are required.")
+        signoff_ctx = _verify_signoff_provenance(root=root, lib_dir=lib_dir, args=args, gds_path=gds_path)
+
+    run_dir = make_run_dir(root, project, "verify", args.run_id)
     steps: list[dict[str, Any]] = []
     check_statuses: list[str] = []
     drc_result: Any = None
     lvs_result: Any = None
     pex_result: Any = None
+    drc_stage_status: str | None = None
+    lvs_stage_status: str | None = None
+    pex_stage_status: str | None = None
 
-    gds_path = Path(args.gds).resolve()
     if not gds_path.is_file() and not args.dry_run:
         raise FileNotFoundError(f"GDS file not found: {gds_path}")
+    gds_sha256_initial = (
+        signoff_ctx["gds_sha256"]
+        if signoff_ctx is not None
+        else (_file_sha256(gds_path) if gds_path.is_file() else None)
+    )
+    if signoff_ctx is not None:
+        steps.append(
+            {
+                "step": "signoff_provenance_check",
+                "returncode": 0,
+                "layout": signoff_ctx["layout"],
+                "circuit": signoff_ctx["circuit"],
+                "interface": signoff_ctx["interface"],
+                "top": signoff_ctx["top"],
+                "source_cell": signoff_ctx["source_cell"],
+                "gds_sha256": signoff_ctx["gds_sha256"],
+            }
+        )
 
     py_runner = _find_klayout_runner(pdk_dir)
     failed = False
@@ -2633,6 +3405,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
 
         if drc_failed and not continue_on_drc_fail:
             failed = True
+        drc_stage_status = check_statuses[-1] if check_statuses else None
 
     # Assemble shared reference schematic (and apply device_map.json once) when LVS and/or PEX is requested
     lvs_cfg = exe.get("lvs") or {}
@@ -2644,16 +3417,20 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
     base_netlist_path: Path | None = None
     mapped_netlist_path: Path | None = None
     device_map_info: dict[str, Any] | None = None
-    subckt_name: str | None = args.subckt
+    cdl_sha256: str | None = None
+    subckt_name: str | None = signoff_ctx["subckt"] if signoff_ctx is not None else args.subckt
 
     if not failed and (need_lvs or need_pex):
         if args.ckt:
             toa_bin = find_tool("toa", args.toa, prefix)
             if not toa_bin:
                 raise RuntimeError("toa binary required to assemble --ckt for LVS/PEX.")
-            lib_dir = (root / (args.lib or (project.get("paths") or {}).get("toa_lib") or "toa-lib")).resolve()
             ckt_out = run_dir / "lvs-ckt"
-            ckt_dir = _resolve_toa_object_dir(root, lib_dir, args.ckt)
+            ckt_dir = (
+                signoff_ctx["circuit_dir"]
+                if signoff_ctx is not None
+                else _resolve_toa_object_dir(root, lib_dir, args.ckt)
+            )
             ckt_target = str(ckt_dir) if ckt_dir is not None else args.ckt
             asm_cmd = [
                 toa_bin,
@@ -2677,7 +3454,10 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 failed = True
                 check_statuses.append("failed")
             elif not args.dry_run:
-                run_data = json.loads((ckt_out / "toa-run.json").read_text(encoding="utf-8"))
+                if signoff_ctx is not None:
+                    run_data = _validate_assembled_ckt_run(ckt_out, signoff_ctx["circuit"], signoff_ctx["subckt"])
+                else:
+                    run_data = json.loads((ckt_out / "toa-run.json").read_text(encoding="utf-8"))
                 top_rel = run_data.get("top")
                 if top_rel:
                     cand = Path(top_rel)
@@ -2701,6 +3481,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 "step": "lvs_device_map",
                 "returncode": 0,
                 "device_map": str(device_map_path),
+                "device_map_sha256": device_map_info["device_map_sha256"],
                 "rewritten_instances": device_map_info["rewritten_instances"],
             }
             if device_map_info.get("normalized_spectre_instances"):
@@ -2708,6 +3489,13 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
             if device_map_info.get("appended_stubs"):
                 step_map["appended_stubs"] = device_map_info["appended_stubs"]
             steps.append(step_map)
+        if not failed and mapped_netlist_path and mapped_netlist_path.is_file() and not args.dry_run:
+            cdl_sha256 = _file_sha256(mapped_netlist_path)
+        if signoff_ctx is not None and not failed:
+            if not mapped_netlist_path or not mapped_netlist_path.is_file() or not cdl_sha256:
+                raise ValueError("Signoff failed to derive mapped CDL/SPICE netlist from sealed --ckt.")
+            if _file_sha256(gds_path) != gds_sha256_initial:
+                raise ValueError("Signoff GDS file changed on disk before verification.")
 
     if not failed and need_lvs:
         backend = lvs_cfg.get("backend", "pa-verify")
@@ -2880,9 +3668,20 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                         json.dumps(
                             {
                                 "backend": backend,
+                                "handoff_status": "created",
+                                "job_status": "not_run",
+                                "lvs_verdict": "not_run",
+                                "signoff": signoff_mode,
+                                "reference_origin": (
+                                    "sealed_circuit_signoff"
+                                    if signoff_ctx is not None
+                                    else ("direct_schematic_exploratory" if args.schematic else "assembled_circuit_exploratory")
+                                ),
                                 "config": lvs_cfg,
                                 "gds": str(gds_path),
+                                "gds_sha256": gds_sha256_initial,
                                 "schematic": str(netlist_path) if netlist_path else None,
+                                "cdl_sha256": cdl_sha256,
                                 "lvs_format": lvs_format,
                                 "device_map": device_map_info,
                                 "top": args.top,
@@ -2903,8 +3702,14 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 }
                 steps.append({"step": f"lvs_{backend}_handoff", "returncode": 0, "handoff": str(handoff)})
                 check_statuses.append("dry_run" if args.dry_run else "handoff")
+        lvs_stage_status = check_statuses[-1] if check_statuses else None
 
     if not failed and need_pex:
+        if signoff_ctx is not None:
+            if _file_sha256(gds_path) != gds_sha256_initial:
+                raise ValueError("Signoff GDS file changed on disk before PEX.")
+            if mapped_netlist_path and cdl_sha256 and _file_sha256(mapped_netlist_path) != cdl_sha256:
+                raise ValueError("Signoff derived CDL file changed on disk before PEX.")
         backend = pex_cfg.get("backend", "pa-verify")
         pex_netlist_path: Path | None = mapped_netlist_path
         pex_stem = args.top or subckt_name or gds_path.stem
@@ -3013,9 +3818,19 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                     json.dumps(
                         {
                             "backend": backend,
+                            "handoff_status": "created",
+                            "job_status": "not_run",
+                            "signoff": signoff_mode,
+                            "reference_origin": (
+                                "sealed_circuit_signoff"
+                                if signoff_ctx is not None
+                                else ("direct_schematic_exploratory" if args.schematic else "assembled_circuit_exploratory")
+                            ),
                             "config": pex_cfg,
                             "gds": str(gds_path),
+                            "gds_sha256": gds_sha256_initial,
                             "schematic": str(pex_netlist_path) if pex_netlist_path else None,
+                            "cdl_sha256": cdl_sha256,
                             "lvs_format": lvs_format,
                             "device_map": device_map_info,
                             "top": args.top,
@@ -3041,6 +3856,104 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
             }
             steps.append({"step": f"pex_{backend}_handoff", "returncode": 0, "handoff": str(handoff)})
             check_statuses.append("dry_run" if args.dry_run else "handoff")
+        pex_stage_status = check_statuses[-1] if check_statuses else None
+
+    # Attach separated handoff_status / job_status / lvs_verdict fields per stage and top-level
+    drc_backend = str((exe.get("drc") or {}).get("backend") or "pa-verify")
+    lvs_backend = str(lvs_cfg.get("backend") or "pa-verify")
+    pex_backend = str(pex_cfg.get("backend") or "pa-verify")
+    drc_st_fields = _classify_stage_statuses(
+        drc_result, drc_stage_status, backend=drc_backend, submitted=bool(args.submit), dry_run=bool(args.dry_run)
+    )
+    lvs_st_fields = _classify_stage_statuses(
+        lvs_result,
+        lvs_stage_status,
+        backend=lvs_backend,
+        submitted=bool(args.submit),
+        dry_run=bool(args.dry_run),
+        is_lvs=True,
+    )
+    pex_st_fields = _classify_stage_statuses(
+        pex_result, pex_stage_status, backend=pex_backend, submitted=bool(args.submit), dry_run=bool(args.dry_run)
+    )
+    if isinstance(drc_result, dict):
+        drc_result.update(drc_st_fields)
+    if isinstance(lvs_result, dict):
+        lvs_result.update(lvs_st_fields)
+    if isinstance(pex_result, dict):
+        pex_result.update(pex_st_fields)
+
+    active_stage_fields = [
+        f
+        for st_val, f in (
+            (drc_stage_status, drc_st_fields),
+            (lvs_stage_status, lvs_st_fields),
+            (pex_stage_status, pex_st_fields),
+        )
+        if st_val is not None
+    ]
+    h_vals = [f["handoff_status"] for f in active_stage_fields]
+    j_vals = [f["job_status"] for f in active_stage_fields]
+    if "submitted" in h_vals:
+        overall_handoff_status = "submitted"
+    elif "created" in h_vals:
+        overall_handoff_status = "created"
+    elif "local" in h_vals:
+        overall_handoff_status = "local"
+    else:
+        overall_handoff_status = "not_run"
+
+    if "failed" in j_vals:
+        overall_job_status = "failed"
+    elif "queued_or_running" in j_vals:
+        overall_job_status = "queued_or_running"
+    elif "succeeded" in j_vals:
+        overall_job_status = "succeeded"
+    else:
+        overall_job_status = "not_run"
+
+    overall_lvs_verdict = lvs_st_fields["lvs_verdict"]
+
+    if signoff_ctx is not None:
+        reference_origin = "sealed_circuit_signoff"
+    elif args.schematic:
+        reference_origin = "direct_schematic_exploratory"
+    elif args.ckt:
+        reference_origin = "assembled_circuit_exploratory"
+    else:
+        reference_origin = "none"
+
+    provenance: dict[str, Any] = {
+        "signoff": signoff_mode,
+        "reference_origin": reference_origin,
+        "circuit": signoff_ctx["circuit"] if signoff_ctx is not None else args.ckt,
+        "layout": signoff_ctx["layout"] if signoff_ctx is not None else getattr(args, "lay", None),
+        "interface": signoff_ctx["interface"] if signoff_ctx is not None else None,
+        "top": signoff_ctx["top"] if signoff_ctx is not None else args.top,
+        "subckt": subckt_name,
+        "source_cell": signoff_ctx["source_cell"] if signoff_ctx is not None else None,
+        "logical_root_id": signoff_ctx["logical_root_id"] if signoff_ctx is not None else None,
+        "gen_id": signoff_ctx["gen_id"] if signoff_ctx is not None else None,
+        "gds": str(gds_path),
+        "gds_sha256": gds_sha256_initial,
+        "cdl": str(mapped_netlist_path) if mapped_netlist_path is not None else None,
+        "cdl_sha256": cdl_sha256,
+        "device_map": (
+            {
+                "path": device_map_info["device_map"],
+                "sha256": device_map_info["device_map_sha256"],
+                "schema": device_map_info.get("device_map_schema"),
+            }
+            if device_map_info is not None
+            else None
+        ),
+        "converter_version": CONVERTER_VERSION,
+    }
+    if signoff_ctx is not None:
+        provenance["build_check_report"] = signoff_ctx["build_check_report"]
+        provenance["replay_check_report"] = signoff_ctx["replay_check_report"]
+        provenance["build_check"] = signoff_ctx["build_check"]
+        provenance["replay_check"] = signoff_ctx["replay_check"]
 
     if failed or "failed" in check_statuses:
         status = "failed"
@@ -3061,10 +3974,14 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
         "schema": "plain-analog-verify-summary/1",
         "stage": "verify",
         "status": status,
+        "handoff_status": overall_handoff_status,
+        "job_status": overall_job_status,
+        "lvs_verdict": overall_lvs_verdict,
         "verified": verified,
         "ok": ok,
         "dry_run": args.dry_run,
         "run_dir": str(run_dir),
+        "provenance": provenance,
         "drc": drc_result,
         "lvs": lvs_result,
         "pex": pex_result,
@@ -3182,7 +4099,36 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_ver.add_argument("--gds", required=True, help="Path to built layout GDS.")
     p_ver.add_argument("--ckt", default=None, help="TOA ckt object for LVS schematic assembly.")
-    p_ver.add_argument("--schematic", default=None, help="Direct SPICE netlist path for LVS (if not using --ckt).")
+    p_ver.add_argument(
+        "--lay",
+        "--layout",
+        dest="lay",
+        default=None,
+        help="Sealed TOA lay_<40-hex> object for --signoff selected-root provenance verification.",
+    )
+    p_ver.add_argument("--schematic", default=None, help="Direct SPICE netlist path for LVS (exploratory only; rejected by --signoff).")
+    p_ver.add_argument(
+        "--signoff",
+        action="store_true",
+        help="Strict signoff provenance mode: requires sealed --lay + --ckt + --gds + --top + checked build & offline replay evidence; rejects direct --schematic.",
+    )
+    p_ver.add_argument(
+        "--build-dir",
+        default=None,
+        help="Laylark checked build output directory (default: parent directory of --gds).",
+    )
+    p_ver.add_argument(
+        "--replay-evidence",
+        "--replay-report",
+        dest="replay_evidence",
+        default=None,
+        help="Offline `laylark assert --check-level full --out` report JSON (auto-discovered near --build-dir if omitted).",
+    )
+    p_ver.add_argument(
+        "--lay-run",
+        default=None,
+        help="Optional `toa lay assemble` directory (toa-run.json) for assembly hash cross-checking in --signoff.",
+    )
     p_ver.add_argument("--lib", default=None, help="TOA library directory.")
     p_ver.add_argument("--top", default=None, help="Top cell name for DRC/LVS.")
     p_ver.add_argument("--subckt", default=None, help="Reference SPICE subckt name for LVS.")
