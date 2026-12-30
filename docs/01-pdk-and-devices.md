@@ -40,6 +40,10 @@ To keep `project.yaml` portable across remote Linux servers and Windows/macOS wo
 
 Store read-only local mirrors of private foundry PDKs under `~/.plain-analog-private/pdks/<pdk.id>` (or set `PLAIN_ANALOG_PRIVATE_PDK_HOME`) so every developer and CI runner resolves the same `pdk.id` automatically. When mounting an external PDK that does not yet wrap a `pdk.json`, document its verified model file names, section names, terminal order, `W/L/nf` convention, `dbu`/`grid`, and layer table inside `PROJECT_BRIEF.md` (without committing proprietary PDK files or NDA-protected numbers into a public repository).
 
+### L1 Zero-Download Client Stub Packs (`pack_kind: "stub"`)
+
+For protected processes where models, GDS layouts, and verification decks stay strictly on a remote Seancer server, workstations only need a clean client stub pack (`pdk.json` with `"pack_kind": "stub"`, `"maturity": "placeholder"`, and `"capabilities": {"layout": {"laylark_root": "backend/laylark/stub"}}`). A stub pack contains only `pdk.json`, `devices.csv`, `SHA256SUMS`, `frontend/symbols/`, `stdcells/{catalog.json,cells.v,symbols.rnl}`, and `backend/laylark/stub/` (no local `frontend/models/`, `frontend/callbacks/`, `verification/lvs/device_map.json`, `backend/laylark/native/`, or GDS files). Both `scripts/check_project.py` and `scripts/run_flow.py` detect `pack_kind: "stub"` automatically, mount `@pdk` to `backend/laylark/stub`, keep local `laylark check` in `placeholder` maturity (reserving `production=true` for remote `layout.laylark-build@1`), skip local `device_map.json` rewriting, and chain `server_only` `layout_ref` and `pex_ref` handles across `layout` -> `verify` -> `sim`.
+
 ## 2. Parameter-Callback Discipline
 
 - **Never fabricate derived device parameters.** Do not guess `ad`, `as`, `pd`, `ps`, `nrd`, `nrs`, `sa`, `sb`, or stress/LOD parameters when a PDK provides callbacks (`frontend/callbacks/`) or a subcircuit wrapper that computes them from `(w, l, nf, m)`.

@@ -62,6 +62,10 @@ execution:
 #   corner_map: {}
 # execution:
 #   layout:
+#     # local | seancer (set seancer for L1 zero-download stub PDK remote builds via layout.laylark-build@1)
+#     backend: seancer
+#     command: seancer
+#     job_type: layout.laylark-build@1
 #     # Optional Laylark assertion work budget forwarded to build --check and assert:
 #     max_check_work: 500000
 #   simulator:

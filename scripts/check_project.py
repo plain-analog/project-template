@@ -18,6 +18,7 @@ TOA_OBJ_RE = re.compile(
     r"^(ifc|ckt|tbn|tpl|evd|adp|doc|lib|lay)_([0-9a-f]{40}|draft-[a-z0-9][a-z0-9-]*)$"
 )
 VALID_BACKENDS = {"ngspice", "pa-verify", "klayout", "magic", "netgen", "seancer", "custom"}
+VALID_LAYOUT_BACKENDS = {"local", "seancer"}
 EXPECTED_GATES = ("G0", "G1", "G2", "G3", "G4", "G5")
 
 SKIP_DIRS = {
@@ -368,8 +369,23 @@ def _probe_toa_flags(resolved_toa: str) -> tuple[bool, bool]:
     return ("--rnl-path" in help_text), ("--mount" in help_text)
 
 
+def resolve_pdk_pack_kind(pdk_dir: Path | None) -> str | None:
+    """Return normalized `pack_kind` from `pdk.json` (e.g. 'stub', 'full'), or None if unset."""
+    if not pdk_dir or not pdk_dir.is_dir():
+        return None
+    pdk_json = pdk_dir / "pdk.json"
+    if not pdk_json.is_file():
+        return None
+    try:
+        meta = json.loads(pdk_json.read_text(encoding="utf-8"))
+        val = str(meta.get("pack_kind") or "").strip().lower()
+        return val or None
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
 def _resolve_pdk_laylark_root(pdk_dir: Path | None) -> Path | None:
-    """Resolve canonical @pdk Laylark root: pdk.json laylark_root -> backend/laylark (or backend/laylark/tech)."""
+    """Resolve canonical @pdk Laylark root: pdk.json laylark_root -> backend/laylark (or stub/tech)."""
     if not pdk_dir or not pdk_dir.is_dir():
         return None
     pdk_json = pdk_dir / "pdk.json"
@@ -390,11 +406,16 @@ def _resolve_pdk_laylark_root(pdk_dir: Path | None) -> Path | None:
         except (json.JSONDecodeError, OSError):
             pass
     pdk_lyk = pdk_dir / "backend" / "laylark"
+    pdk_stub = pdk_lyk / "stub"
     pdk_tech = pdk_lyk / "tech"
+    if resolve_pdk_pack_kind(pdk_dir) == "stub" and pdk_stub.is_dir():
+        return pdk_stub.resolve()
     if pdk_lyk.is_dir() and any(pdk_lyk.glob("*.lyk")):
         return pdk_lyk.resolve()
     if pdk_tech.is_dir():
         return pdk_tech.resolve()
+    if pdk_stub.is_dir():
+        return pdk_stub.resolve()
     if pdk_lyk.is_dir():
         return pdk_lyk.resolve()
     return None
@@ -561,6 +582,16 @@ def check_repo(
                         errors.append(
                             f"project.yaml execution.{stage}.backend={backend!r} not in {sorted(VALID_BACKENDS)}."
                         )
+                if "layout" in exe and exe.get("layout") is not None:
+                    lay_cfg = exe.get("layout")
+                    if not isinstance(lay_cfg, dict):
+                        errors.append("project.yaml execution.layout must be a mapping.")
+                    else:
+                        lay_backend = lay_cfg.get("backend")
+                        if lay_backend is not None and lay_backend not in VALID_LAYOUT_BACKENDS:
+                            errors.append(
+                                f"project.yaml execution.layout.backend={lay_backend!r} not in {sorted(VALID_LAYOUT_BACKENDS)}."
+                            )
             checks["project_yaml"] = {"ok": True, "pdk": (pdk or {}).get("id")}
         except Exception as exc:
             errors.append(f"Failed to parse project.yaml: {exc}")
@@ -767,6 +798,9 @@ def check_repo(
 
     effective_prefix = resolve_prefix(proj, prefix)
     pdk_dir = resolve_pdk_dir(root, proj, pdk_override, effective_prefix)
+    pdk_pack_kind = resolve_pdk_pack_kind(pdk_dir)
+    if isinstance(checks.get("project_yaml"), dict):
+        checks["project_yaml"]["pdk_pack_kind"] = pdk_pack_kind
     pdk_id = str(((proj or {}).get("pdk") or {}).get("id") or "").strip()
     rnl_symbols_dir: Path | None = None
     pdk_symbol_packages: set[str] = set()
@@ -847,6 +881,7 @@ def check_repo(
                 errors.append(f"toa verify --types failed on {rel_lib}: {diags or proc.stderr.strip()}")
         checks["toa_verify"] = {
             "tool": resolved_toa,
+            "pdk_pack_kind": pdk_pack_kind,
             "rnl_paths": toa_rnl_paths,
             "mounts": reported_mounts,
             "libraries": toa_results,

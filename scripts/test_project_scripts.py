@@ -6,6 +6,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -445,6 +446,110 @@ class TestCheckProject(unittest.TestCase):
             self.assertEqual(calls_old[0], ["--help"])
             self.assertNotIn("--rnl-path", calls_old[1])
             self.assertNotIn("--mount", calls_old[1])
+
+    def test_execution_layout_validation_and_stub_pack_detection(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-stub-chk-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            _make_minimal_repo(root)
+            # Re-write project.yaml cleanly with execution.layout inside execution block
+            _write_lf(
+                root / "project.yaml",
+                "\n".join(
+                    [
+                        "schema: plain-analog-project/1",
+                        "name: stub-chk",
+                        "title: Stub Check",
+                        "toolchain: {toa: '0.3.3', rnl: '0.7.0', laylark: '0.2'}",
+                        "pdk: {id: stub-pdk, maturity: release, path: ''}",
+                        "execution:",
+                        "  layout: {backend: seancer, command: seancer, job_type: layout.laylark-build@1}",
+                        "  simulator: {backend: seancer, command: seancer, job_type: sim.spectre@1}",
+                        "  drc: {backend: seancer, command: seancer, job_type: layout.calibre-drc@1}",
+                        "  lvs: {backend: seancer, command: seancer, job_type: layout.calibre-lvs@1}",
+                        "  pex: {backend: seancer, command: seancer, job_type: layout.calibre-pex@1}",
+                        "paths: {toa_lib: toa-lib}",
+                    ]
+                )
+                + "\n",
+            )
+            lay_dir = root / "toa-lib" / "lay_draft-s1"
+            _write_lf(lay_dir / "toa.yaml", "toa: 1\nname: s1\n")
+            _write_lf(lay_dir / "lay.yaml", "kind: laylark\nuses:\n  pdk: external\n")
+
+            stub_pdk = tmp / "stub-pdk"
+            _write_lf(
+                stub_pdk / "pdk.json",
+                json.dumps(
+                    {
+                        "schema": "plain-analog-pdk/1",
+                        "id": "stub-pdk",
+                        "pack_kind": "stub",
+                        "maturity": "placeholder",
+                        "capabilities": {
+                            "layout": {
+                                "laylark_root": "backend/laylark/stub",
+                                "laylark_entry": "tech.lyk",
+                                "laylark_class": "StubTech",
+                                "stub_api_sha256": "0" * 64,
+                            }
+                        },
+                    }
+                )
+                + "\n",
+            )
+            _write_lf(stub_pdk / "devices.csv", "cell,model,terminals\nnch,nch_model,4\n")
+            _write_lf(stub_pdk / "frontend" / "symbols" / "stub.rnl", '* @PACKAGE(name="pdk-stub")\n')
+            _write_lf(stub_pdk / "stdcells" / "symbols.rnl", '* @PACKAGE(name="pdk-stub-std")\n')
+            _write_lf(stub_pdk / "backend" / "laylark" / "stub" / "tech.lyk", "# stub tech\n")
+
+            log_toa = tmp / "toa_stub_calls.jsonl"
+            mock_toa = tmp / "mock_toa_stub.py"
+            _write_lf(
+                mock_toa,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "args = sys.argv[1:]",
+                        f"with open({str(log_toa)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps(args) + '\\n')",
+                        "if '--help' in args:",
+                        "    print('toa verify TARGET... [--types [--mount SLOT=LAY|DIR]... [--rnl-path DIR]...]')",
+                        "    sys.exit(0)",
+                        "print(json.dumps({'kind': 'result', 'ok': True, 'errors': 0, 'warnings': 0, 'unchecked': []}))",
+                    ]
+                )
+                + "\n",
+            )
+            toa_shim = _make_shim(tmp / "bin", "toa", mock_toa)
+
+            res = check_project.check_repo(
+                root, str(toa_shim), "__none__", "__none__", pdk_override=str(stub_pdk)
+            )
+            self.assertTrue(res["ok"], res["errors"])
+            self.assertEqual(res["checks"]["project_yaml"]["pdk_pack_kind"], "stub")
+            tv = res["checks"]["toa_verify"]
+            self.assertEqual(tv["pdk_pack_kind"], "stub")
+            stub_root = str((stub_pdk / "backend" / "laylark" / "stub").resolve())
+            sym_root = str((stub_pdk / "frontend" / "symbols").resolve())
+            std_root = str((stub_pdk / "stdcells").resolve())
+            self.assertEqual(tv["mounts"], [f"pdk={stub_root}"])
+            self.assertEqual(tv["rnl_paths"], [sym_root, std_root])
+            calls = [json.loads(ln) for ln in log_toa.read_text(encoding="utf-8").splitlines()]
+            self.assertIn(f"pdk={stub_root}", calls[1])
+            self.assertIn(sym_root, calls[1])
+            self.assertIn(std_root, calls[1])
+
+            # Reject invalid execution.layout.backend
+            _write_lf(
+                root / "project.yaml",
+                (root / "project.yaml").read_text(encoding="utf-8").replace("backend: seancer", "backend: bogus", 1),
+            )
+            bad = check_project.check_repo(
+                root, "__none__", "__none__", "__none__", pdk_override=str(stub_pdk)
+            )
+            self.assertFalse(bad["ok"])
+            self.assertTrue(any("execution.layout.backend" in e for e in bad["errors"]))
 
 
 class TestRunFlow(unittest.TestCase):
@@ -3016,6 +3121,801 @@ class TestRunFlow(unittest.TestCase):
             self.assertEqual(out_so["provenance"]["reference_origin"], "sealed_circuit_signoff")
             self.assertEqual(out_so["lvs"]["layout_plates"], ["vout", "vin"])
             self.assertEqual(out_so["lvs"]["schematic_plates"], ["vin", "vout"])
+
+    def test_stub_pdk_forces_placeholder_maturity_locally(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-stub-mat-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            lay_dir = root / "toa-lib" / "lay_draft-stubmat"
+            _write_lf(lay_dir / "toa.yaml", "toa: 1\nname: stubmat\n")
+            _write_lf(lay_dir / "lay.yaml", "kind: laylark\nuses:\n  pdk: external\n")
+            _write_lf(lay_dir / "src" / "main.lyk", "# stub layout\n")
+
+            stub_pdk = tmp / "stub-pdk"
+            _write_lf(
+                stub_pdk / "pdk.json",
+                json.dumps(
+                    {
+                        "schema": "plain-analog-pdk/1",
+                        "id": "stub-pdk",
+                        "pack_kind": "stub",
+                        "maturity": "placeholder",
+                        "capabilities": {"layout": {"laylark_root": "backend/laylark/stub"}},
+                    }
+                )
+                + "\n",
+            )
+            _write_lf(stub_pdk / "backend" / "laylark" / "stub" / "tech.lyk", "# stub tech\n")
+
+            ll_log = tmp / "laylark_calls.jsonl"
+            mock_toa = tmp / "mock_toa_lay.py"
+            _write_lf(
+                mock_toa,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        "out_dir = Path(args[args.index('-o') + 1])",
+                        "out_dir.mkdir(parents=True, exist_ok=True)",
+                        "pdk_path = ''",
+                        "for idx, tok in enumerate(args):",
+                        "    if tok == '--mount' and idx + 1 < len(args) and args[idx + 1].startswith('pdk='):",
+                        "        pdk_path = args[idx + 1].split('=', 1)[1]",
+                        "cfg = {",
+                        "    'entry_root': 'lay_draft-stubmat',",
+                        "    'roots': {",
+                        "        'lay_draft-stubmat': {'path': str(out_dir / 'src'), 'mounts': {'pdk': 'pdk'}},",
+                        "        'pdk': {'path': pdk_path},",
+                        "    },",
+                        "}",
+                        "(out_dir / 'eval-config.json').write_text(json.dumps(cfg, indent=2) + '\\n', encoding='utf-8')",
+                        "print(json.dumps({'kind': 'result', 'ok': True}))",
+                    ]
+                )
+                + "\n",
+            )
+            mock_ll = tmp / "mock_laylark_stub.py"
+            _write_lf(
+                mock_ll,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        "cfg_data = None",
+                        "if '--config' in args:",
+                        "    cfg_p = Path(args[args.index('--config') + 1])",
+                        "    cfg_data = json.loads(cfg_p.read_text(encoding='utf-8'))",
+                        f"with open({str(ll_log)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps({'args': args, 'cfg': cfg_data}) + '\\n')",
+                        "if args and args[0] == 'build':",
+                        "    out_d = Path(args[args.index('--out-dir') + 1])",
+                        "    out_d.mkdir(parents=True, exist_ok=True)",
+                        "    (out_d / 'layout.gds').write_bytes(b'GDS')",
+                        "    (out_d / 'check-evidence.json').write_text('{}', encoding='utf-8')",
+                        "elif args and args[0] == 'assert':",
+                        "    rep = {'report': {'completed': True, 'tops': []}}",
+                        "    if '--out' in args:",
+                        "        Path(args[args.index('--out') + 1]).write_text(json.dumps(rep), encoding='utf-8')",
+                        "    print(json.dumps(rep))",
+                        "    sys.exit(0)",
+                        "print(json.dumps({'ok': True}))",
+                    ]
+                )
+                + "\n",
+            )
+            toa_shim = _make_shim(tmp / "bin", "toa", mock_toa)
+            ll_shim = _make_shim(tmp / "bin", "laylark", mock_ll)
+
+            # project.yaml explicitly declares pdk.maturity: release, AND we pass --production!
+            _write_lf(
+                root / "project.yaml",
+                "\n".join(
+                    [
+                        "schema: plain-analog-project/1",
+                        "name: stub-mat-test",
+                        "title: Stub Maturity Test",
+                        "toolchain: {toa: '0.3.3', rnl: '0.7.0', laylark: '0.2'}",
+                        f"pdk: {{id: stub-pdk, maturity: release, path: {stub_pdk.as_posix()}}}",
+                        "execution:",
+                        "  simulator: {backend: ngspice, command: ngspice}",
+                        "  drc: {backend: pa-verify, command: pa-verify}",
+                        "  lvs: {backend: pa-verify, command: pa-verify}",
+                        "  pex: {backend: pa-verify, command: pa-verify, mode: rc}",
+                        "paths: {toa_lib: toa-lib, runs: runs}",
+                    ]
+                )
+                + "\n",
+            )
+
+            env_clean = dict(os.environ)
+            for k in ("PLAIN_ANALOG_HOME", "PLAIN_ANALOG_PRIVATE_PDK_HOME"):
+                env_clean.pop(k, None)
+            p = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--toa",
+                    str(toa_shim),
+                    "--laylark",
+                    str(ll_shim),
+                    "--json",
+                    "layout",
+                    "--lay",
+                    "lay_draft-stubmat",
+                    "--production",
+                    "--run-id",
+                    "ut-stub-mat-1",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_clean,
+            )
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            out = json.loads(p.stdout)
+            self.assertEqual(out["status"], "verified")
+            self.assertEqual(out["pdk_pack_kind"], "stub")
+            self.assertEqual(out["local_pdk_maturity"], "placeholder")
+            self.assertFalse(out["production"])
+            run_dir = Path(out["run_dir"])
+            self.assertTrue((run_dir / "summary.json").is_file())
+            self.assertTrue((run_dir / "layout-summary.json").is_file())
+            # Original eval-config.json must stay untouched while eval-config.placeholder.json sets maturity=placeholder
+            orig_cfg = json.loads((run_dir / "assemble" / "eval-config.json").read_text(encoding="utf-8"))
+            self.assertNotIn("maturity", orig_cfg["roots"]["pdk"])
+            ph_cfg = json.loads((run_dir / "assemble" / "eval-config.placeholder.json").read_text(encoding="utf-8"))
+            self.assertEqual(ph_cfg["roots"]["pdk"]["maturity"], "placeholder")
+            calls = [json.loads(ln) for ln in ll_log.read_text(encoding="utf-8").splitlines()]
+            check_call = next(c for c in calls if c["args"][0] == "check")
+            build_call = next(c for c in calls if c["args"][0] == "build")
+            self.assertNotIn("--production", check_call["args"])
+            self.assertNotIn("--production", build_call["args"])
+            self.assertEqual(check_call["cfg"]["roots"]["pdk"]["maturity"], "placeholder")
+
+    def test_sim_stub_pdk_scratch_model_and_pex_ref_chaining(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-stub-sim-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            tpl_dir = root / "toa-lib" / "tpl_draft-stubsim"
+            _write_lf(
+                tpl_dir / "toa.yaml",
+                "toa: 1\nname: stubsim\ndependencies:\n  file:\n    - {file: stub_models.lib}\n",
+            )
+            _write_lf(
+                tpl_dir / "tpl.yaml",
+                "\n".join(
+                    [
+                        "configs:",
+                        "  tt:",
+                        "    tbn: tbn_draft-a",
+                        "    dut: ckt_draft-a",
+                        "    models:",
+                        "      - {file: stub_models.lib, section: tt_nom}",
+                    ]
+                )
+                + "\n",
+            )
+
+            # Stub PDK pack with NO frontend/models/
+            stub_pdk = tmp / "stub-pdk"
+            _write_lf(
+                stub_pdk / "pdk.json",
+                json.dumps(
+                    {
+                        "schema": "plain-analog-pdk/1",
+                        "id": "stub-pdk",
+                        "pack_kind": "stub",
+                        "maturity": "placeholder",
+                    }
+                )
+                + "\n",
+            )
+
+            # Prior verify run containing server_only pex_ref
+            prior_pex_run = root / "runs" / "prior-pex"
+            prior_pex_run.mkdir(parents=True)
+            expected_pex_ref = "srv1:layout.calibre-pex@1/task-pex-77/pex.tar.gz"
+            _write_lf(
+                prior_pex_run / "summary.json",
+                json.dumps(
+                    {
+                        "schema": "plain-analog-verify-summary/1",
+                        "status": "verified",
+                        "pex_ref": expected_pex_ref,
+                        "pex_server_only": True,
+                    }
+                )
+                + "\n",
+            )
+
+            ws_seen_log = tmp / "ws_seen.json"
+            seancer_log = tmp / "seancer_sim_calls.jsonl"
+            mock_toa = tmp / "mock_toa_stubsim.py"
+            _write_lf(
+                mock_toa,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        "ws_path = Path(args[args.index('-w') + 1])",
+                        "out_dir = Path(args[args.index('-o') + 1])",
+                        "out_dir.mkdir(parents=True, exist_ok=True)",
+                        "recs = [json.loads(ln) for ln in ws_path.read_text(encoding='utf-8').splitlines() if ln.strip()]",
+                        "model_rec = next((r for r in recs if r.get('file') == 'stub_models.lib'), None)",
+                        "if not model_rec or not Path(model_rec['path']).is_file():",
+                        "    sys.stderr.write('E_RUN_MODEL: missing stub_models.lib\\n')",
+                        "    sys.exit(1)",
+                        "mp = Path(model_rec['path'])",
+                        f"Path({str(ws_seen_log)!r}).write_text(json.dumps({{'path': str(mp), 'size': mp.stat().st_size}}), encoding='utf-8')",
+                        "(out_dir / 'src').mkdir(parents=True, exist_ok=True)",
+                        "(out_dir / 'src' / 'dut.scs').write_text('subckt ota_top (in out)\\nends ota_top\\n', encoding='utf-8')",
+                        "(out_dir / 'input.scs').write_text(",
+                        "    'simulator lang=spectre\\n'",
+                        "    + f'include \"{mp.as_posix()}\" section=tt_nom\\n'",
+                        "    + 'include \"src/dut.scs\"\\n'",
+                        "    + 'dcOp dc\\n',",
+                        "    encoding='utf-8',",
+                        ")",
+                        "run_spec = {",
+                        "    'top': 'input.scs',",
+                        "    'simulator': {'results': 'results', 'format': 'psfascii'},",
+                        "    'conditions': {'models': [{'file': 'stub_models.lib', 'path': mp.as_posix(), 'section': 'tt_nom'}], 'options': {'temp': 27}},",
+                        "    'files': [{'path': 'src/dut.scs'}],",
+                        "}",
+                        "(out_dir / 'toa-run.json').write_text(json.dumps(run_spec, indent=2), encoding='utf-8')",
+                        "print(json.dumps({'kind': 'result', 'ok': True}))",
+                    ]
+                )
+                + "\n",
+            )
+            mock_seancer = tmp / "mock_seancer_stubsim.py"
+            _write_lf(
+                mock_seancer,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        f"with open({str(seancer_log)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps(args) + '\\n')",
+                        "if 'result' in args:",
+                        "    print(json.dumps({'ok': True, 'outputs': {}}))",
+                        "    sys.exit(0)",
+                        "print(json.dumps({'ok': True, 'handle': 'h-sim-1', 'state': 'succeeded', 'verdict': 'pass'}))",
+                    ]
+                )
+                + "\n",
+            )
+            toa_shim = _make_shim(tmp / "bin", "toa", mock_toa)
+            seancer_shim = _make_shim(tmp / "bin", "seancer", mock_seancer)
+
+            _write_lf(
+                root / "project.yaml",
+                "\n".join(
+                    [
+                        "schema: plain-analog-project/1",
+                        "name: stub-sim-test",
+                        "title: Stub Sim Test",
+                        "toolchain: {toa: '0.3.3', rnl: '0.7.0', laylark: '0.2'}",
+                        f"pdk: {{id: stub-pdk, maturity: release, path: {stub_pdk.as_posix()}}}",
+                        "execution:",
+                        f"  simulator: {{backend: seancer, command: {seancer_shim.as_posix()}, job_type: sim.spectre@1}}",
+                        "  drc: {backend: seancer, command: seancer}",
+                        "  lvs: {backend: seancer, command: seancer}",
+                        "  pex: {backend: seancer, command: seancer}",
+                        "paths: {toa_lib: toa-lib, runs: runs}",
+                    ]
+                )
+                + "\n",
+            )
+
+            env_clean = dict(os.environ)
+            for k in ("PLAIN_ANALOG_HOME", "PLAIN_ANALOG_PRIVATE_PDK_HOME"):
+                env_clean.pop(k, None)
+            p = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--toa",
+                    str(toa_shim),
+                    "--json",
+                    "sim",
+                    "--tpl",
+                    "tpl_draft-stubsim",
+                    "--pex-run",
+                    str(prior_pex_run),
+                    "--pex-top",
+                    "ota_top",
+                    "--pex-include",
+                    "auto",
+                    "--submit",
+                    "--skip-usage-check",
+                    "--run-id",
+                    "ut-stub-sim-1",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_clean,
+            )
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            out = json.loads(p.stdout)
+            self.assertEqual(out["status"], "verified")
+            self.assertEqual(out["pdk_pack_kind"], "stub")
+            self.assertEqual(out["pex_ref"], expected_pex_ref)
+            # Zero-byte scratch placeholder satisfied toa tpl assemble
+            ws_seen = json.loads(ws_seen_log.read_text(encoding="utf-8"))
+            self.assertEqual(ws_seen["size"], 0)
+            # Warning recommending models: [] emitted cleanly
+            self.assertTrue(out.get("warnings"))
+            self.assertTrue(any("models: []" in w for w in out["warnings"]))
+            # Staged seancer bundle stripped the scratch model include cleanly
+            staged_top = (Path(out["run_dir"]) / "seancer_bundle" / "input.scs").read_text(encoding="utf-8")
+            self.assertIn("server-side PDK model omitted: stub_models.lib", staged_top)
+            self.assertNotIn("plain-analog-stub-models", staged_top)
+            # Seancer received pex_archive ref + pex_top + pex_include + normalized corner
+            scalls = [json.loads(ln) for ln in seancer_log.read_text(encoding="utf-8").splitlines()]
+            run_call = next(c for c in scalls if "sim.spectre@1" in c)
+            self.assertIn(f"pex_archive={expected_pex_ref}", run_call)
+            self.assertIn("pex_top=ota_top", run_call)
+            self.assertIn("pex_include=auto", run_call)
+            self.assertIn("corner=tt", run_call)
+
+    def test_layout_seancer_path_free_bundle_and_server_only_ref(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-lay-rem-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            lay_dir = root / "toa-lib" / "lay_draft-rem1"
+            _write_lf(lay_dir / "toa.yaml", "toa: 1\nname: rem1\n")
+            _write_lf(lay_dir / "lay.yaml", "kind: laylark\nuses:\n  pdk: external\n")
+            _write_lf(lay_dir / "src" / "main.lyk", 'load("@pdk/tech.lyk", "StubTech")\n# entry main\n')
+            _write_lf(lay_dir / "src" / "helpers" / "sub.lyk", "# helper module\n")
+
+            ckt_dir = root / "toa-lib" / "ckt_draft-rem1"
+            _write_lf(ckt_dir / "toa.yaml", "toa: 1\nname: rem1\n")
+            _write_lf(ckt_dir / "ckt.yaml", "subckt: ota_top\n")
+
+            stub_pdk = tmp / "stub-pdk"
+            _write_lf(
+                stub_pdk / "pdk.json",
+                json.dumps(
+                    {
+                        "schema": "plain-analog-pdk/1",
+                        "id": "stub-pdk",
+                        "pack_kind": "stub",
+                        "maturity": "placeholder",
+                        "capabilities": {"layout": {"laylark_root": "backend/laylark/stub"}},
+                    }
+                )
+                + "\n",
+            )
+            _write_lf(stub_pdk / "backend" / "laylark" / "stub" / "tech.lyk", "# stub tech\n")
+
+            ll_log = tmp / "ll_rem_calls.jsonl"
+            seancer_log = tmp / "seancer_lay_calls.jsonl"
+            mock_toa = tmp / "mock_toa_rem.py"
+            _write_lf(
+                mock_toa,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        "out_dir = Path(args[args.index('-o') + 1])",
+                        "out_dir.mkdir(parents=True, exist_ok=True)",
+                        "pdk_path = ''",
+                        "for idx, tok in enumerate(args):",
+                        "    if tok == '--mount' and idx + 1 < len(args) and args[idx + 1].startswith('pdk='):",
+                        "        pdk_path = args[idx + 1].split('=', 1)[1]",
+                        "(out_dir / 'netlists').mkdir(parents=True, exist_ok=True)",
+                        "sch_file = out_dir / 'netlists' / 'sch.sp'",
+                        "sch_file.write_text('.subckt ota_top in out\\n.ends ota_top\\n', encoding='utf-8')",
+                        "cfg = {",
+                        "    'entry_root': 'lay_draft-rem1',",
+                        "    'roots': {",
+                        f"        'lay_draft-rem1': {{'path': {(lay_dir / 'src').resolve().as_posix()!r}, 'mounts': {{'pdk': 'pdk'}}}},",
+                        "        'pdk': {'path': pdk_path},",
+                        "    },",
+                        "    'netlist_map': {'sch': sch_file.resolve().as_posix()},",
+                        "}",
+                        "(out_dir / 'eval-config.json').write_text(json.dumps(cfg, indent=2) + '\\n', encoding='utf-8')",
+                        "print(json.dumps({'kind': 'result', 'ok': True}))",
+                    ]
+                )
+                + "\n",
+            )
+            mock_ll = tmp / "mock_ll_rem.py"
+            _write_lf(
+                mock_ll,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "args = sys.argv[1:]",
+                        f"with open({str(ll_log)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps(args) + '\\n')",
+                        "print(json.dumps({'ok': True}))",
+                    ]
+                )
+                + "\n",
+            )
+            expected_lay_ref = "srv1:layout.laylark-build@1/task-lay-101/layout.gds"
+            expected_gds_sha = "a" * 64
+            mock_seancer = tmp / "mock_seancer_lay.py"
+            _write_lf(
+                mock_seancer,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        f"with open({str(seancer_log)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps(args) + '\\n')",
+                        "if 'result' in args:",
+                        "    out_d = Path(args[args.index('-o') + 1])",
+                        "    out_d.mkdir(parents=True, exist_ok=True)",
+                        "    bs = out_d / 'build-summary.json'",
+                        "    bs.write_text(json.dumps({'top_cell': 'OTA_TOP', 'violations': 0, 'unchecked': 0}), encoding='utf-8')",
+                        "    png = out_d / 'preview.png'",
+                        "    png.write_bytes(b'\\x89PNG\\r\\n\\x1a\\n')",
+                        "    outs = {",
+                        f"        'layout': {{'ref': {expected_lay_ref!r}, 'name': 'layout.gds', 'size_bytes': 4096, 'sha256': {expected_gds_sha!r}, 'server_only': True, 'skipped': True}},",
+                        "        'build_summary': {'ref': 'srv1:build-summary', 'name': 'build-summary.json', 'server_only': False, 'local': str(bs)},",
+                        "        'preview_png': {'ref': 'srv1:preview', 'name': 'preview.png', 'server_only': False, 'local': str(png)},",
+                        "    }",
+                        "    print(json.dumps({'ok': True, 'outputs': outs}))",
+                        "    sys.exit(0)",
+                        "print(json.dumps({'ok': True, 'handle': 'h-lay-101', 'state': 'succeeded', 'verdict': 'pass'}))",
+                    ]
+                )
+                + "\n",
+            )
+            toa_shim = _make_shim(tmp / "bin", "toa", mock_toa)
+            ll_shim = _make_shim(tmp / "bin", "laylark", mock_ll)
+            seancer_shim = _make_shim(tmp / "bin", "seancer", mock_seancer)
+
+            _write_lf(
+                root / "project.yaml",
+                "\n".join(
+                    [
+                        "schema: plain-analog-project/1",
+                        "name: lay-rem-test",
+                        "title: Remote Layout Test",
+                        "toolchain: {toa: '0.3.3', rnl: '0.7.0', laylark: '0.2'}",
+                        f"pdk: {{id: stub-pdk, maturity: release, path: {stub_pdk.as_posix()}}}",
+                        "execution:",
+                        f"  layout: {{backend: seancer, command: {seancer_shim.as_posix()}, job_type: layout.laylark-build@1}}",
+                        "  simulator: {backend: seancer, command: seancer}",
+                        "  drc: {backend: seancer, command: seancer}",
+                        "  lvs: {backend: seancer, command: seancer}",
+                        "  pex: {backend: seancer, command: seancer}",
+                        "paths: {toa_lib: toa-lib, runs: runs}",
+                    ]
+                )
+                + "\n",
+            )
+
+            env_clean = dict(os.environ)
+            for k in ("PLAIN_ANALOG_HOME", "PLAIN_ANALOG_PRIVATE_PDK_HOME"):
+                env_clean.pop(k, None)
+
+            # 1. Safe handoff without --submit exits 2 and runs local stub check without --production
+            p_ho = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--toa",
+                    str(toa_shim),
+                    "--laylark",
+                    str(ll_shim),
+                    "--json",
+                    "layout",
+                    "--lay",
+                    "lay_draft-rem1",
+                    "--ckt",
+                    "ckt_draft-rem1",
+                    "--run-id",
+                    "ut-lay-handoff",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_clean,
+            )
+            self.assertEqual(p_ho.returncode, 2, p_ho.stdout + p_ho.stderr)
+            out_ho = json.loads(p_ho.stdout)
+            self.assertEqual(out_ho["status"], "handoff")
+            self.assertEqual(out_ho["local_pdk_maturity"], "placeholder")
+            self.assertFalse(out_ho["local_production"])
+            self.assertTrue(out_ho["production"])
+
+            # 2. Live --submit runs layout.laylark-build@1 with path-free relative bundle and captures server_only ref
+            p_sub = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--toa",
+                    str(toa_shim),
+                    "--laylark",
+                    str(ll_shim),
+                    "--json",
+                    "layout",
+                    "--lay",
+                    "lay_draft-rem1",
+                    "--ckt",
+                    "ckt_draft-rem1",
+                    "--top-cell",
+                    "OTA_TOP",
+                    "--max-check-work",
+                    "250000",
+                    "--max-occurrences",
+                    "5000",
+                    "--render",
+                    "--submit",
+                    "--skip-usage-check",
+                    "--run-id",
+                    "ut-lay-submit",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_clean,
+            )
+            self.assertEqual(p_sub.returncode, 0, p_sub.stdout + p_sub.stderr)
+            out_sub = json.loads(p_sub.stdout)
+            self.assertEqual(out_sub["status"], "verified")
+            self.assertEqual(out_sub["layout_ref"], expected_lay_ref)
+            self.assertTrue(out_sub["layout_server_only"])
+            self.assertEqual(out_sub["gds_sha256"], expected_gds_sha)
+            self.assertEqual(out_sub["build_summary"]["top_cell"], "OTA_TOP")
+            self.assertTrue(Path(out_sub["preview_png"]).is_file())
+            # summary.json persisted with full metadata
+            persisted = json.loads((Path(out_sub["run_dir"]) / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(persisted["layout_ref"], expected_lay_ref)
+            self.assertEqual(persisted["gds_sha256"], expected_gds_sha)
+
+            # Verify local laylark check never received --production
+            ll_calls = [json.loads(ln) for ln in ll_log.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(all("--production" not in c for c in ll_calls))
+
+            # Verify staged bundle has zero host absolute paths anywhere
+            bundle_dir = Path(out_sub["bundle_dir"])
+            self.assertTrue((bundle_dir / "main.lyk").is_file())
+            self.assertTrue((bundle_dir / "helpers" / "sub.lyk").is_file())
+            self.assertTrue((bundle_dir / "lay.yaml").is_file())
+            self.assertTrue((bundle_dir / "eval-config.json").is_file())
+            abs_re = re.compile(r"[A-Za-z]:[/\\]|/(?:Users|home|tmp|var)/")
+            for f in bundle_dir.rglob("*"):
+                if f.is_file():
+                    txt = f.read_text(encoding="utf-8")
+                    self.assertNotIn(str(tmp), txt, f"Host temp path leaked in {f}")
+                    self.assertNotIn(tmp.as_posix(), txt, f"Host POSIX path leaked in {f}")
+                    self.assertIsNone(abs_re.search(txt), f"Absolute path leaked in {f}: {txt}")
+
+            # Verify seancer CLI flags
+            scalls = [json.loads(ln) for ln in seancer_log.read_text(encoding="utf-8").splitlines()]
+            run_call = next(c for c in scalls if "layout.laylark-build@1" in c)
+            self.assertIn("--mode", run_call)
+            self.assertIn("batch", run_call)
+            self.assertIn(f"source={bundle_dir}", run_call)
+            self.assertTrue(any(tok.startswith("schematic=") for tok in run_call))
+            for expected_kv in (
+                "pdk=stub-pdk",
+                "entry=main.lyk",
+                "entry_name=main",
+                "top_cell=OTA_TOP",
+                "check_level=full",
+                "max_check_work=250000",
+                "max_occurrences=5000",
+                "production=true",
+                "render=true",
+                "render_theme=light",
+                "render_annotate=true",
+                "netlist_name=sch",
+            ):
+                self.assertIn(expected_kv, run_call)
+
+    def test_verify_layout_ref_chaining_no_server_device_map_and_protected_pex(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-ver-ref-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            root.mkdir()
+            sch = tmp / "ota.cdl"
+            _write_lf(sch, ".SUBCKT ota_top in out vdd vss\nXM1 out in vss vss / nch_macro w=4u l=0.5u\n.ENDS ota_top\n")
+
+            # Stub PDK pack with NO verification/lvs/device_map.json
+            stub_pdk = tmp / "stub-pdk"
+            _write_lf(
+                stub_pdk / "pdk.json",
+                json.dumps({"schema": "plain-analog-pdk/1", "id": "stub-pdk", "pack_kind": "stub", "maturity": "placeholder"})
+                + "\n",
+            )
+
+            # Prior remote layout run with server_only layout_ref (and NO local GDS on disk)
+            prior_lay_run = root / "runs" / "lay-rem-01"
+            prior_lay_run.mkdir(parents=True)
+            expected_lay_ref = "srv1:layout.laylark-build@1/task-lay-202/layout.gds"
+            expected_gds_sha = "b" * 64
+            _write_lf(
+                prior_lay_run / "summary.json",
+                json.dumps(
+                    {
+                        "schema": "plain-analog-layout-summary/1",
+                        "status": "verified",
+                        "layout_ref": expected_lay_ref,
+                        "layout_server_only": True,
+                        "gds_sha256": expected_gds_sha,
+                    }
+                )
+                + "\n",
+            )
+
+            expected_pex_ref = "srv1:layout.calibre-pex@1/task-pex-303/pex.tar.gz"
+            expected_pex_sha = "c" * 64
+            seancer_log = tmp / "seancer_ver_ref.jsonl"
+            mock_seancer = tmp / "mock_seancer_ver_ref.py"
+            _write_lf(
+                mock_seancer,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        f"with open({str(seancer_log)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps(args) + '\\n')",
+                        "if 'result' in args:",
+                        "    out_d = Path(args[args.index('-o') + 1])",
+                        "    out_d.mkdir(parents=True, exist_ok=True)",
+                        "    handle = args[args.index('result') + 1]",
+                        "    if handle == 'h-pex':",
+                        "        ps = out_d / 'pex-summary.json'",
+                        "        ps.write_text(json.dumps({'nets': 12, 'capacitors': 44, 'resistors': 18}), encoding='utf-8')",
+                        "        # Protected PEX: pex_archive is server_only=True and NO pex.tar.gz is written locally",
+                        "        outs = {",
+                        f"            'pex_archive': {{'ref': {expected_pex_ref!r}, 'name': 'pex.tar.gz', 'size_bytes': 8192, 'sha256': {expected_pex_sha!r}, 'server_only': True, 'skipped': True}},",
+                        "            'pex_summary': {'ref': 'srv1:pex-summary', 'name': 'pex-summary.json', 'server_only': False, 'local': str(ps)},",
+                        "        }",
+                        "        print(json.dumps({'ok': True, 'outputs': outs}))",
+                        "        sys.exit(0)",
+                        "    print(json.dumps({'ok': True, 'outputs': {}}))",
+                        "    sys.exit(0)",
+                        "if 'layout.calibre-drc@1' in args:",
+                        "    print(json.dumps({'ok': True, 'handle': 'h-drc', 'state': 'succeeded', 'verdict': 'pass'}))",
+                        "    sys.exit(0)",
+                        "if 'layout.calibre-lvs@1' in args:",
+                        "    print(json.dumps({'ok': True, 'handle': 'h-lvs', 'state': 'succeeded', 'verdict': 'pass'}))",
+                        "    sys.exit(0)",
+                        "if 'layout.calibre-pex@1' in args:",
+                        "    print(json.dumps({'ok': True, 'handle': 'h-pex', 'state': 'succeeded', 'verdict': 'pass'}))",
+                        "    sys.exit(0)",
+                        "print(json.dumps({'ok': True}))",
+                    ]
+                )
+                + "\n",
+            )
+            seancer_shim = _make_shim(tmp / "bin", "seancer", mock_seancer)
+
+            _write_lf(
+                root / "project.yaml",
+                "\n".join(
+                    [
+                        "schema: plain-analog-project/1",
+                        "name: ver-ref-test",
+                        "title: Verify Ref Test",
+                        "toolchain: {toa: '0.3.3', rnl: '0.7.0', laylark: '0.2'}",
+                        f"pdk: {{id: stub-pdk, maturity: release, path: {stub_pdk.as_posix()}}}",
+                        "execution:",
+                        "  simulator: {backend: seancer, command: seancer}",
+                        f"  drc: {{backend: seancer, command: {seancer_shim.as_posix()}, job_type: layout.calibre-drc@1}}",
+                        f"  lvs: {{backend: seancer, command: {seancer_shim.as_posix()}, job_type: layout.calibre-lvs@1, format: cdl}}",
+                        f"  pex: {{backend: seancer, command: {seancer_shim.as_posix()}, job_type: layout.calibre-pex@1, mode: batch, extract: rcc}}",
+                        "paths: {runs: runs}",
+                    ]
+                )
+                + "\n",
+            )
+
+            env_clean = dict(os.environ)
+            for k in ("PLAIN_ANALOG_HOME", "PLAIN_ANALOG_PRIVATE_PDK_HOME"):
+                env_clean.pop(k, None)
+
+            # 1. --lay-run auto-discovers layout_ref (no --gds), forwards --no-server-device-map, captures server_only pex_ref
+            p = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--json",
+                    "verify",
+                    "--kind",
+                    "all",
+                    "--lay-run",
+                    str(prior_lay_run),
+                    "--schematic",
+                    str(sch),
+                    "--top",
+                    "ota_top",
+                    "--no-server-device-map",
+                    "--submit",
+                    "--skip-usage-check",
+                    "--run-id",
+                    "ut-ver-ref-1",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_clean,
+            )
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            out = json.loads(p.stdout)
+            self.assertEqual(out["status"], "verified")
+            self.assertEqual(out["layout_ref"], expected_lay_ref)
+            self.assertEqual(out["provenance"]["layout_ref"], expected_lay_ref)
+            self.assertIsNone(out["provenance"]["gds"])
+            self.assertEqual(out["provenance"]["gds_sha256"], expected_gds_sha)
+            self.assertIsNone(out["provenance"]["device_map"])
+            self.assertEqual(out["provenance"]["pdk_pack_kind"], "stub")
+            self.assertTrue(out["provenance"]["no_server_device_map"])
+            # Protected PEX captured without local pex.tar.gz extraction
+            self.assertEqual(out["pex_ref"], expected_pex_ref)
+            self.assertTrue(out["pex_server_only"])
+            self.assertEqual(out["pex_archive_sha256"], expected_pex_sha)
+            self.assertEqual(out["pex_summary"]["capacitors"], 44)
+            self.assertNotIn("extracted_pex", out["pex"])
+            # Both summary.json and verify-summary.json persisted cleanly
+            run_dir = Path(out["run_dir"])
+            sum_doc = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(sum_doc["pex_ref"], expected_pex_ref)
+            self.assertEqual(sum_doc["pex_summary"]["resistors"], 18)
+
+            scalls = [json.loads(ln) for ln in seancer_log.read_text(encoding="utf-8").splitlines()]
+            drc_call = next(c for c in scalls if "layout.calibre-drc@1" in c)
+            lvs_call = next(c for c in scalls if "layout.calibre-lvs@1" in c)
+            pex_call = next(c for c in scalls if "layout.calibre-pex@1" in c)
+            self.assertIn(f"layout={expected_lay_ref}", drc_call)
+            self.assertIn(f"layout={expected_lay_ref}", lvs_call)
+            self.assertIn(f"layout={expected_lay_ref}", pex_call)
+            self.assertIn("device_map=false", lvs_call)
+            self.assertIn("device_map=false", pex_call)
+
+            # 2. Explicit --layout-ref works directly without --lay-run (DRC only)
+            p_direct = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--json",
+                    "verify",
+                    "--kind",
+                    "drc",
+                    "--layout-ref",
+                    expected_lay_ref,
+                    "--top",
+                    "ota_top",
+                    "--submit",
+                    "--skip-usage-check",
+                    "--run-id",
+                    "ut-ver-ref-direct",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_clean,
+            )
+            self.assertEqual(p_direct.returncode, 0, p_direct.stdout + p_direct.stderr)
+            self.assertEqual(json.loads(p_direct.stdout)["layout_ref"], expected_lay_ref)
 
 
 if __name__ == "__main__":

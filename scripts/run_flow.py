@@ -38,6 +38,7 @@ from check_project import (  # noqa: E402
     find_tool,
     parse_simple_yaml,
     resolve_pdk_dir,
+    resolve_pdk_pack_kind,
     resolve_prefix,
 )
 
@@ -167,22 +168,111 @@ def _normalize_seancer_corner(section: str, corner_map: dict[str, Any] | None = 
     return raw
 
 
+def _collect_tpl_model_files(tpl_dir: Path | None) -> list[str]:
+    """Collect unique model filenames declared in tpl.yaml configs/tests or toa.yaml dependencies."""
+    if not tpl_dir or not tpl_dir.is_dir():
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_name: Any) -> None:
+        name = str(raw_name or "").strip()
+        if not name or name in seen or not _is_valid_toa_filename(name):
+            return
+        seen.add(name)
+        found.append(name)
+
+    def _scan_models(models_obj: Any) -> None:
+        if not isinstance(models_obj, list):
+            return
+        for entry in models_obj:
+            if isinstance(entry, dict) and entry.get("file"):
+                _add(entry["file"])
+            elif isinstance(entry, str):
+                _add(entry)
+
+    tpl_yaml = tpl_dir / "tpl.yaml"
+    if tpl_yaml.is_file():
+        try:
+            tpl_data = parse_simple_yaml(tpl_yaml.read_text(encoding="utf-8"))
+            _scan_models(tpl_data.get("models"))
+            configs = tpl_data.get("configs")
+            if isinstance(configs, dict):
+                for cfg_val in configs.values():
+                    if isinstance(cfg_val, dict):
+                        _scan_models(cfg_val.get("models"))
+            tests = tpl_data.get("tests")
+            if isinstance(tests, dict):
+                for t_val in tests.values():
+                    if isinstance(t_val, dict):
+                        _scan_models(t_val.get("models"))
+        except Exception:
+            pass
+
+    toa_yaml = tpl_dir / "toa.yaml"
+    if toa_yaml.is_file():
+        try:
+            toa_data = parse_simple_yaml(toa_yaml.read_text(encoding="utf-8"))
+            deps = toa_data.get("dependencies")
+            if isinstance(deps, dict):
+                _scan_models(deps.get("file"))
+        except Exception:
+            pass
+
+    return found
+
+
+def _resolve_run_ref(
+    run_path_arg: str,
+    *,
+    key: str,
+    summary_files: tuple[str, ...],
+    nested_stage: str | None = None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Read a remote ref (e.g. layout_ref or pex_ref) from a prior run directory or summary JSON."""
+    cand = Path(run_path_arg).expanduser().resolve()
+    files_to_try: list[Path] = []
+    if cand.is_file():
+        files_to_try.append(cand)
+    elif cand.is_dir():
+        for fname in summary_files:
+            p = cand / fname
+            if p.is_file():
+                files_to_try.append(p)
+    for fpath in files_to_try:
+        try:
+            data = json.loads(fpath.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        val = data.get(key)
+        if not val and nested_stage and isinstance(data.get(nested_stage), dict):
+            val = data[nested_stage].get(key)
+        if not val and isinstance(data.get("remote"), dict):
+            val = data["remote"].get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip(), data
+    return None, None
+
+
 def write_workspace_list(
     run_dir: Path,
     pdk_dir: Path | None,
     root: Path | None = None,
     *,
     external: bool = True,
+    extra_model_files: list[str] | None = None,
 ) -> Path:
     """Create a TOA 0.3.1 Spec 5.1 compliant workspace.source.jsonl outside library directories.
 
     Places the file under `<tempdir>/plain-analog-ws/` when `external=True` so `toa` honors
     machine-local `file` lines even when the repository root holds `library.source.jsonl`.
     """
+    tag = hashlib.sha1(str(run_dir.resolve()).encode("utf-8")).hexdigest()[:8]
     if external:
         ws_dir = Path(tempfile.gettempdir()) / "plain-analog-ws"
         ws_dir.mkdir(parents=True, exist_ok=True)
-        tag = hashlib.sha1(str(run_dir.resolve()).encode("utf-8")).hexdigest()[:8]
         safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", run_dir.name)
         ws_path = ws_dir / f"{safe_name}-{tag}.workspace.source.jsonl"
     else:
@@ -198,6 +288,7 @@ def write_workspace_list(
                 }
             )
         )
+    seen_names: set[str] = set()
     if pdk_dir and pdk_dir.is_dir():
         models_dir = pdk_dir / "frontend" / "models"
         if models_dir.is_dir():
@@ -212,7 +303,6 @@ def write_workspace_list(
                     continue
                 candidates.append((len(rel.parts), rel.as_posix(), mf))
             candidates.sort(key=lambda item: (item[0], item[1]))
-            seen_names: set[str] = set()
             for _, _, mf in candidates:
                 if mf.name in seen_names:
                     continue
@@ -220,6 +310,18 @@ def write_workspace_list(
                 lines.append(
                     json.dumps({"file": mf.name, "path": mf.resolve().as_posix()})
                 )
+    if extra_model_files:
+        stub_models_dir = Path(tempfile.gettempdir()) / "plain-analog-stub-models" / tag
+        for fname in extra_model_files:
+            if not _is_valid_toa_filename(fname) or fname in seen_names:
+                continue
+            stub_models_dir.mkdir(parents=True, exist_ok=True)
+            placeholder_f = stub_models_dir / fname
+            placeholder_f.write_bytes(b"")
+            seen_names.add(fname)
+            lines.append(
+                json.dumps({"file": fname, "path": placeholder_f.resolve().as_posix()})
+            )
     ws_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     return ws_path
 
@@ -270,6 +372,7 @@ def _apply_pdk_maturity_to_eval_config(eval_cfg: Path, pdk_maturity: str) -> Pat
     roots = cfg.get("roots")
     if not isinstance(roots, dict):
         return eval_cfg
+    entry_root = cfg.get("entry_root")
     pdk_root_ids: set[str] = set()
     for root_spec in roots.values():
         if isinstance(root_spec, dict):
@@ -278,6 +381,9 @@ def _apply_pdk_maturity_to_eval_config(eval_cfg: Path, pdk_maturity: str) -> Pat
                 for slot in ("pdk", "native"):
                     if isinstance(mounts.get(slot), str):
                         pdk_root_ids.add(mounts[slot])
+    for slot in ("pdk", "native"):
+        if slot in roots and slot != entry_root:
+            pdk_root_ids.add(slot)
     changed = False
     for rid in pdk_root_ids:
         target = roots.get(rid)
@@ -302,7 +408,7 @@ def _snippet(text: str, limit: int = 2000) -> str:
 
 
 def resolve_laylark_pdk_root(pdk_dir: Path | None) -> Path | None:
-    """Resolve canonical @pdk Laylark root: pdk.json laylark_root -> backend/laylark (or backend/laylark/tech)."""
+    """Resolve canonical @pdk Laylark root: pdk.json laylark_root -> backend/laylark (or stub/tech)."""
     if not pdk_dir or not pdk_dir.is_dir():
         return None
     pdk_json = pdk_dir / "pdk.json"
@@ -323,11 +429,16 @@ def resolve_laylark_pdk_root(pdk_dir: Path | None) -> Path | None:
         except (json.JSONDecodeError, OSError):
             pass
     pdk_lyk = pdk_dir / "backend" / "laylark"
+    pdk_stub = pdk_lyk / "stub"
     pdk_tech = pdk_lyk / "tech"
+    if resolve_pdk_pack_kind(pdk_dir) == "stub" and pdk_stub.is_dir():
+        return pdk_stub.resolve()
     if pdk_lyk.is_dir() and any(pdk_lyk.glob("*.lyk")):
         return pdk_lyk.resolve()
     if pdk_tech.is_dir():
         return pdk_tech.resolve()
+    if pdk_stub.is_dir():
+        return pdk_stub.resolve()
     if pdk_lyk.is_dir():
         return pdk_lyk.resolve()
     return None
@@ -1296,7 +1407,7 @@ def _stage_seancer_sim_bundle(
         bname = Path(target_raw.replace("\\", "/")).name.lower()
         if bname in model_names:
             return True
-        if "/frontend/models/" in norm:
+        if "/frontend/models/" in norm or "/plain-analog-stub-models/" in norm:
             return True
         return False
 
@@ -1368,6 +1479,154 @@ def _stage_seancer_sim_bundle(
         "staged_files": staged_rel_files,
         "commented_model_includes": commented_models,
         "rewritten_includes": rewritten_includes,
+    }
+
+
+def _stage_seancer_layout_bundle(
+    lay_dir: Path | None,
+    asm_dir: Path,
+    entry: str,
+    bundle_dir: Path,
+    *,
+    run_dir: Path,
+) -> dict[str, Any]:
+    """Stage a path-free relative Laylark source bundle for remote `layout.laylark-build@1`.
+
+    Copies `.lyk` sources from `lay_dir/src` (or the assembled entry root), `lay.yaml`, any
+    non-PDK dependency roots, and rewrites `eval-config.json` with relative POSIX paths only
+    so zero host absolute paths are uploaded to the Seancer server.
+    """
+    entry_str = str(entry or "main.lyk:main").strip()
+    if ":" in entry_str:
+        entry_file, entry_name = entry_str.split(":", 1)
+    else:
+        entry_file, entry_name = entry_str, "main"
+    entry_file = entry_file.replace("\\", "/").lstrip("./")
+    entry_name = entry_name.strip() or "main"
+
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    staged_files: list[str] = []
+
+    def _copy_tree(src_root: Path, dst_root: Path, rel_prefix: str = "") -> None:
+        if not src_root.is_dir():
+            return
+        for item in sorted(src_root.rglob("*")):
+            if not item.is_file():
+                continue
+            rel = item.relative_to(src_root)
+            if any(part.startswith(".") for part in rel.parts):
+                continue
+            dst = dst_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, dst)
+            rel_posix = (Path(rel_prefix) / rel).as_posix() if rel_prefix else rel.as_posix()
+            staged_files.append(rel_posix)
+
+    eval_cfg_path = asm_dir / "eval-config.json"
+    eval_cfg_data: dict[str, Any] | None = None
+    if eval_cfg_path.is_file():
+        try:
+            parsed = json.loads(eval_cfg_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                eval_cfg_data = parsed
+        except (json.JSONDecodeError, OSError):
+            eval_cfg_data = None
+
+    src_root: Path | None = None
+    if lay_dir and (lay_dir / "src").is_dir():
+        src_root = (lay_dir / "src").resolve()
+    elif eval_cfg_data:
+        entry_root_id = eval_cfg_data.get("entry_root")
+        roots_obj = eval_cfg_data.get("roots")
+        if isinstance(roots_obj, dict) and isinstance(entry_root_id, str):
+            ent_spec = roots_obj.get(entry_root_id)
+            if isinstance(ent_spec, dict) and ent_spec.get("path"):
+                cand = Path(str(ent_spec["path"]))
+                if not cand.is_absolute():
+                    cand = (asm_dir / cand).resolve()
+                if cand.is_dir():
+                    src_root = cand.resolve()
+
+    if src_root is not None:
+        _copy_tree(src_root, bundle_dir)
+
+    if lay_dir and (lay_dir / "lay.yaml").is_file():
+        shutil.copy2(lay_dir / "lay.yaml", bundle_dir / "lay.yaml")
+        staged_files.append("lay.yaml")
+
+    staged_schematic: Path | None = None
+    if eval_cfg_data is not None:
+        staged_cfg = json.loads(json.dumps(eval_cfg_data))
+        entry_root_id = staged_cfg.get("entry_root")
+        roots_obj = staged_cfg.get("roots")
+        pdk_root_ids: set[str] = set()
+        if isinstance(roots_obj, dict):
+            for r_spec in roots_obj.values():
+                if isinstance(r_spec, dict) and isinstance(r_spec.get("mounts"), dict):
+                    for slot in ("pdk", "native"):
+                        mounted_id = r_spec["mounts"].get(slot)
+                        if isinstance(mounted_id, str):
+                            pdk_root_ids.add(mounted_id)
+            for slot in ("pdk", "native"):
+                if slot in roots_obj and slot != entry_root_id:
+                    pdk_root_ids.add(slot)
+            for rid, r_spec in roots_obj.items():
+                if not isinstance(r_spec, dict):
+                    continue
+                if rid == entry_root_id:
+                    r_spec["path"] = "."
+                elif rid in pdk_root_ids:
+                    r_spec["path"] = f"external/{re.sub(r'[^A-Za-z0-9._-]', '_', str(rid))}"
+                else:
+                    raw_p = str(r_spec.get("path") or "").strip()
+                    safe_rid = re.sub(r"[^A-Za-z0-9._-]", "_", str(rid))
+                    rel_dst = f"roots/{safe_rid}"
+                    if raw_p:
+                        cand_p = Path(raw_p)
+                        if not cand_p.is_absolute():
+                            cand_p = (asm_dir / cand_p).resolve()
+                        if cand_p.is_dir():
+                            _copy_tree(cand_p, bundle_dir / rel_dst, rel_prefix=rel_dst)
+                    r_spec["path"] = rel_dst
+
+        netlist_map = staged_cfg.get("netlist_map")
+        if isinstance(netlist_map, dict):
+            cleaned_map: dict[str, str] = {}
+            for net_key, net_val in netlist_map.items():
+                raw_np = str(net_val or "").strip()
+                if not raw_np:
+                    continue
+                cand_np = Path(raw_np)
+                if not cand_np.is_absolute():
+                    cand_np = (asm_dir / cand_np).resolve()
+                if str(net_key) == "sch" and cand_np.is_file() and staged_schematic is None:
+                    staged_schematic = _flatten_spice_includes(
+                        cand_np, run_dir / "seancer_layout_schematic.sp"
+                    )
+                cleaned_map[str(net_key)] = f"netlists/{Path(raw_np.replace(chr(92), '/')).name}"
+            staged_cfg["netlist_map"] = cleaned_map
+
+        (bundle_dir / "eval-config.json").write_text(
+            json.dumps(staged_cfg, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
+        staged_files.append("eval-config.json")
+
+    if staged_schematic is None and (asm_dir / "netlists").is_dir():
+        for ext in ("*.sp", "*.cdl", "*.cir", "*.scs"):
+            cand_nets = sorted((asm_dir / "netlists").glob(ext))
+            if cand_nets:
+                staged_schematic = _flatten_spice_includes(
+                    cand_nets[0], run_dir / "seancer_layout_schematic.sp"
+                )
+                break
+
+    return {
+        "bundle_dir": str(bundle_dir),
+        "entry_file": entry_file,
+        "entry_name": entry_name,
+        "staged_files": staged_files,
+        "schematic_path": str(staged_schematic) if staged_schematic is not None else None,
+        "netlist_name": "sch" if staged_schematic is not None else None,
     }
 
 
@@ -1501,6 +1760,65 @@ def _preflight_seancer_usage(
     if blocked_reason:
         info["reason"] = blocked_reason
     return info, step
+
+
+def _extract_seancer_output_metadata(info: dict[str, Any], fetch_dir: Path | None) -> bool:
+    """Populate server_only ref/summary/preview fields from Seancer outputs; return pex_server_only."""
+    outputs = info.get("outputs") if isinstance(info.get("outputs"), dict) else {}
+
+    def _resolve_local(entry_key: str, default_name: str) -> Path | None:
+        ent = outputs.get(entry_key)
+        if isinstance(ent, dict) and ent.get("local"):
+            cand = Path(str(ent["local"]))
+            if not cand.is_absolute() and fetch_dir is not None:
+                cand = (fetch_dir / cand).resolve()
+            if cand.is_file():
+                return cand.resolve()
+        if fetch_dir is not None:
+            cand = fetch_dir / default_name
+            if cand.is_file():
+                return cand.resolve()
+        return None
+
+    lay_out = outputs.get("layout")
+    if isinstance(lay_out, dict):
+        if lay_out.get("ref"):
+            info["layout_ref"] = str(lay_out["ref"]).strip()
+        info["layout_server_only"] = bool(lay_out.get("server_only", False))
+        if lay_out.get("sha256"):
+            info["gds_sha256"] = str(lay_out["sha256"]).strip()
+        if lay_out.get("local"):
+            info["layout_local"] = str(lay_out["local"])
+
+    bs_path = _resolve_local("build_summary", "build-summary.json")
+    if bs_path is not None:
+        info["build_summary_path"] = str(bs_path)
+        parsed_bs = _parse_json_maybe(bs_path.read_text(encoding="utf-8", errors="replace"))
+        if parsed_bs is not None:
+            info["build_summary"] = parsed_bs
+
+    prev_path = _resolve_local("preview_png", "preview.png")
+    if prev_path is not None:
+        info["preview_png"] = str(prev_path)
+
+    pex_server_only = False
+    pex_out = outputs.get("pex_archive")
+    if isinstance(pex_out, dict):
+        if pex_out.get("ref"):
+            info["pex_ref"] = str(pex_out["ref"]).strip()
+        pex_server_only = bool(pex_out.get("server_only", False))
+        info["pex_server_only"] = pex_server_only
+        if pex_out.get("sha256"):
+            info["pex_archive_sha256"] = str(pex_out["sha256"]).strip()
+
+    ps_path = _resolve_local("pex_summary", "pex-summary.json")
+    if ps_path is not None:
+        info["pex_summary_path"] = str(ps_path)
+        parsed_ps = _parse_json_maybe(ps_path.read_text(encoding="utf-8", errors="replace"))
+        if parsed_ps is not None:
+            info["pex_summary"] = parsed_ps
+
+    return pex_server_only
 
 
 def _submit_seancer_job(
@@ -1661,13 +1979,18 @@ def _submit_seancer_job(
                 info["summary"] = f_payload.get("summary")
             if f_payload.get("outputs") is not None:
                 info["outputs"] = f_payload.get("outputs")
+        pex_server_only = _extract_seancer_output_metadata(info, fetch_dir)
+        outputs_map = info.get("outputs") if isinstance(info.get("outputs"), dict) else {}
+        raw_server_only = bool((outputs_map.get("raw_archive") or {}).get("server_only", False))
         raw_tar = fetch_dir / "raw.tar.gz"
-        if raw_tar.is_file():
+        if not raw_server_only and raw_tar.is_file():
             info["extracted_raw"] = _safe_extract_tar_gz(raw_tar, fetch_dir)
         pex_tar = fetch_dir / "pex.tar.gz"
-        if pex_tar.is_file():
+        if not pex_server_only and pex_tar.is_file():
             info["extracted_pex"] = _safe_extract_tar_gz(pex_tar, fetch_dir)
             info["extracted_pex_dir"] = str(fetch_dir)
+    else:
+        _extract_seancer_output_metadata(info, None)
 
     info["status"] = "verified"
     info["ok"] = True
@@ -1825,11 +2148,54 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
 
     lib_dir = (root / (args.lib or (project.get("paths") or {}).get("toa_lib") or "toa-lib")).resolve()
     pdk_dir = resolve_pdk_dir(root, project, args.pdk_path, prefix)
-    run_dir = make_run_dir(root, project, "sim", args.run_id)
-    ws_path = write_workspace_list(run_dir, pdk_dir, root=root)
-    sim_dir = run_dir / "assemble"
+    pdk_pack_kind = resolve_pdk_pack_kind(pdk_dir)
+    is_stub_pdk = pdk_pack_kind == "stub"
+    sim_cfg = (project.get("execution") or {}).get("simulator") or {}
+    backend = sim_cfg.get("backend", "ngspice")
+
+    pex_ref: str | None = (getattr(args, "pex_ref", None) or "").strip() or None
+    if not pex_ref and getattr(args, "pex_run", None):
+        pex_ref, _ = _resolve_run_ref(
+            str(args.pex_run),
+            key="pex_ref",
+            summary_files=("summary.json", "verify-summary.json"),
+            nested_stage="pex",
+        )
+        if not pex_ref:
+            raise ValueError(
+                f"--pex-run {args.pex_run!r} does not contain a 'pex_ref' in summary.json or verify-summary.json."
+            )
+    if pex_ref and backend != "seancer":
+        raise ValueError(
+            f"--pex-ref / --pex-run requires execution.simulator.backend='seancer', got {backend!r}."
+        )
+
     tpl_dir = _resolve_toa_object_dir(root, lib_dir, args.tpl)
     tpl_target = str(tpl_dir) if tpl_dir is not None else args.tpl
+
+    sim_warnings: list[str] = []
+    extra_model_files: list[str] = []
+    if backend == "seancer" and is_stub_pdk:
+        declared_models = _collect_tpl_model_files(tpl_dir)
+        existing_models: set[str] = set()
+        if pdk_dir and (pdk_dir / "frontend" / "models").is_dir():
+            for mf in (pdk_dir / "frontend" / "models").rglob("*"):
+                if mf.is_file():
+                    existing_models.add(mf.name)
+        extra_model_files = [m for m in declared_models if m not in existing_models]
+        if extra_model_files:
+            sim_warnings.append(
+                f"Stub PDK ({pdk_dir.name if pdk_dir else 'stub'}) has no local frontend/models/; "
+                f"supplied zero-byte scratch placeholder(s) for {', '.join(extra_model_files)} during local "
+                "toa tpl assemble (stripped before Seancer submission). "
+                "For clean `toa evd new` under stub mode, prefer `models: []` in tpl.yaml."
+            )
+
+    run_dir = make_run_dir(root, project, "sim", args.run_id)
+    ws_path = write_workspace_list(
+        run_dir, pdk_dir, root=root, extra_model_files=extra_model_files or None
+    )
+    sim_dir = run_dir / "assemble"
 
     assemble_cmd = [
         toa_bin,
@@ -1845,7 +2211,6 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
         str(sim_dir),
         "--json",
     ]
-    sim_cfg = (project.get("execution") or {}).get("simulator") or {}
     use_lang_switch = _needs_lang_switch(args, root, lib_dir, sim_cfg)
     if args.test:
         assemble_cmd.extend(["-t", args.test])
@@ -1860,7 +2225,7 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
     asm = run_cmd(assemble_cmd, cwd=root, dry_run=False)
     steps.append({"step": "toa_tpl_assemble", "returncode": asm["returncode"], "cmd": assemble_cmd})
     if asm["returncode"] != 0:
-        return {
+        err_summary: dict[str, Any] = {
             "schema": "plain-analog-evidence-summary/1",
             "stage": "sim",
             "status": "failed",
@@ -1870,8 +2235,10 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
             "steps": steps,
             "error": asm["stdout"] or asm["stderr"],
         }
+        if sim_warnings:
+            err_summary["warnings"] = sim_warnings
+        return err_summary
 
-    backend = sim_cfg.get("backend", "ngspice")
     summary: dict[str, Any] = {
         "schema": "plain-analog-evidence-summary/1",
         "stage": "sim",
@@ -1882,10 +2249,15 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
         "backend": backend,
         "lang_switch": use_lang_switch,
         "pdk_dir": str(pdk_dir) if pdk_dir else None,
+        "pdk_pack_kind": pdk_pack_kind,
         "run_dir": str(run_dir),
         "steps": steps,
         "metrics": None,
     }
+    if pex_ref:
+        summary["pex_ref"] = pex_ref
+    if sim_warnings:
+        summary["warnings"] = sim_warnings
 
     if args.dry_run:
         return summary
@@ -1971,12 +2343,19 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
             if "engine" not in extra_params:
                 sim_eng = str(sim_cfg.get("engine") or "aps").strip()
                 sets.append(("engine", sim_eng))
+        if getattr(args, "pex_top", None) and "pex_top" not in extra_params:
+            sets.append(("pex_top", str(args.pex_top).strip()))
+        if getattr(args, "pex_include", None) and "pex_include" not in extra_params:
+            sets.append(("pex_include", str(args.pex_include).strip()))
         for k, v in extra_params.items():
             sets.append((str(k), str(v)))
+        sim_inputs: list[tuple[str, str]] = [("netlist", str(bundle_dir))]
+        if pex_ref:
+            sim_inputs.append(("pex_archive", pex_ref))
         s_status, s_info, s_steps = _submit_seancer_job(
             seancer_bin=seancer_bin,
             job_kind=job_kind,
-            inputs=[("netlist", str(bundle_dir))],
+            inputs=sim_inputs,
             sets=sets,
             run_id=run_dir.name,
             cfg=sim_cfg,
@@ -1999,7 +2378,7 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
             summary["error"] = str(s_info["error"])
     elif backend in ("seancer", "custom"):
         handoff_path = run_dir / f"{backend}-sim-handoff.json"
-        handoff = {
+        handoff: dict[str, Any] = {
             "backend": backend,
             "config": sim_cfg,
             "toa_run_json": str(run_json_path),
@@ -2007,6 +2386,12 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
             "top": top_netlist,
             "results_dir": str(results_dir),
         }
+        if pex_ref:
+            handoff["pex_ref"] = pex_ref
+        if getattr(args, "pex_top", None):
+            handoff["pex_top"] = str(args.pex_top).strip()
+        if getattr(args, "pex_include", None):
+            handoff["pex_include"] = str(args.pex_include).strip()
         handoff_path.write_text(json.dumps(handoff, indent=2) + "\n", encoding="utf-8")
         steps.append({"step": f"{backend}_handoff", "returncode": 0, "handoff": str(handoff_path)})
         summary["status"] = "handoff"
@@ -2053,15 +2438,22 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
 
 
 def cmd_layout(args: argparse.Namespace, root: Path, project: dict[str, Any], prefix: str | None) -> dict[str, Any]:
+    layout_cfg = (project.get("execution") or {}).get("layout") or {}
+    layout_backend = str(getattr(args, "backend", None) or layout_cfg.get("backend") or "local").strip().lower()
+    if layout_backend not in ("local", "seancer"):
+        raise ValueError(f"Unsupported layout backend: {layout_backend!r} (expected 'local' or 'seancer').")
+
     toa_bin = find_tool("toa", args.toa, prefix)
     laylark_bin = find_tool("laylark", args.laylark, prefix)
     if not toa_bin:
         raise RuntimeError("toa binary not found; pass --toa / --prefix or install plain-analog/tools.")
-    if not laylark_bin and not args.dry_run:
+    if layout_backend == "local" and not laylark_bin and not args.dry_run:
         raise RuntimeError("laylark binary not found; pass --laylark / --prefix or install plain-analog/tools.")
 
     lib_dir = (root / (args.lib or (project.get("paths") or {}).get("toa_lib") or "toa-lib")).resolve()
     pdk_dir = resolve_pdk_dir(root, project, args.pdk_path, prefix)
+    pdk_pack_kind = resolve_pdk_pack_kind(pdk_dir)
+    is_stub_pdk = pdk_pack_kind == "stub"
     run_dir = make_run_dir(root, project, "layout", args.run_id)
     ws_path = write_workspace_list(run_dir, pdk_dir, root=root)
     asm_dir = run_dir / "assemble"
@@ -2121,6 +2513,7 @@ def cmd_layout(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
         return {
             "schema": "plain-analog-layout-summary/1",
             "stage": "layout",
+            "backend": layout_backend,
             "status": "failed",
             "verified": False,
             "ok": False,
@@ -2130,12 +2523,15 @@ def cmd_layout(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
         }
 
     eval_cfg = asm_dir / "eval-config.json"
-    pdk_maturity = resolve_pdk_maturity(project, pdk_dir)
+    configured_pdk_maturity = resolve_pdk_maturity(project, pdk_dir)
+    # Stub PDK packs are always placeholder locally even when project.yaml declares maturity=release
+    # (production=true is reserved for the remote real-PDK build on Seancer).
+    local_pdk_maturity = "placeholder" if is_stub_pdk else configured_pdk_maturity
     if not args.dry_run:
-        eval_cfg = _apply_pdk_maturity_to_eval_config(eval_cfg, pdk_maturity)
-    use_production = bool(args.production) or (pdk_maturity == "release")
+        eval_cfg = _apply_pdk_maturity_to_eval_config(eval_cfg, local_pdk_maturity)
+    local_use_production = False if is_stub_pdk else (bool(args.production) or (local_pdk_maturity == "release"))
+    remote_use_production = bool(args.production) or (configured_pdk_maturity == "release")
 
-    layout_cfg = (project.get("execution") or {}).get("layout") or {}
     raw_max_work = (
         args.max_check_work
         if getattr(args, "max_check_work", None) is not None
@@ -2146,6 +2542,233 @@ def cmd_layout(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
         max_check_work = int(raw_max_work)
         if max_check_work <= 0:
             raise ValueError(f"max_check_work must be a positive integer, got {max_check_work}.")
+
+    raw_max_occ = (
+        args.max_occurrences
+        if getattr(args, "max_occurrences", None) is not None
+        else layout_cfg.get("max_occurrences")
+    )
+    max_occurrences: int | None = None
+    if raw_max_occ is not None and str(raw_max_occ).strip() != "":
+        max_occurrences = int(raw_max_occ)
+        if max_occurrences <= 0:
+            raise ValueError(f"max_occurrences must be a positive integer, got {max_occurrences}.")
+
+    if layout_backend == "seancer":
+        local_check_ok = True
+        layout_error: str | None = None
+        if laylark_bin and not args.dry_run:
+            pre_cmd = [laylark_bin, "check", "--config", str(eval_cfg), "--deep", "--json"]
+            if local_use_production:
+                pre_cmd.append("--production")
+            pre_res = run_cmd(pre_cmd, cwd=run_dir, dry_run=False)
+            pre_step: dict[str, Any] = {
+                "step": "laylark_check_local",
+                "returncode": pre_res["returncode"],
+                "cmd": pre_cmd,
+            }
+            if pre_res["returncode"] != 0:
+                if pre_res["stdout"].strip():
+                    log_out = run_dir / "laylark_check_local.stdout.log"
+                    log_out.write_text(pre_res["stdout"], encoding="utf-8")
+                    pre_step["stdout_log"] = str(log_out)
+                    pre_step["stdout_snippet"] = _snippet(pre_res["stdout"])
+                if pre_res["stderr"].strip():
+                    log_err = run_dir / "laylark_check_local.stderr.log"
+                    log_err.write_text(pre_res["stderr"], encoding="utf-8")
+                    pre_step["stderr_log"] = str(log_err)
+                    pre_step["stderr_snippet"] = _snippet(pre_res["stderr"])
+                diag_text = _snippet(pre_res["stderr"] or pre_res["stdout"])
+                layout_error = (
+                    f"laylark_check_local exited with code {pre_res['returncode']}: {diag_text}"
+                    if diag_text
+                    else f"laylark_check_local exited with code {pre_res['returncode']}"
+                )
+                local_check_ok = False
+            steps.append(pre_step)
+        elif not args.dry_run:
+            steps.append(
+                {
+                    "step": "laylark_check_local_skipped",
+                    "returncode": 0,
+                    "note": "laylark binary not found locally; proceeding to remote layout.laylark-build@1.",
+                }
+            )
+
+        if not local_check_ok:
+            fail_summary: dict[str, Any] = {
+                "schema": "plain-analog-layout-summary/1",
+                "stage": "layout",
+                "backend": "seancer",
+                "status": "failed",
+                "verified": False,
+                "ok": False,
+                "dry_run": args.dry_run,
+                "layout": lay_dir.name if lay_dir is not None else args.lay,
+                "pdk_pack_kind": pdk_pack_kind,
+                "pdk_maturity": configured_pdk_maturity,
+                "local_pdk_maturity": local_pdk_maturity,
+                "local_production": local_use_production,
+                "production": remote_use_production,
+                "run_dir": str(run_dir),
+                "steps": steps,
+                "error": layout_error,
+            }
+            for fname in ("layout-summary.json", "summary.json"):
+                (run_dir / fname).write_text(
+                    json.dumps(fail_summary, indent=2) + "\n", encoding="utf-8", newline="\n"
+                )
+            return fail_summary
+
+        bundle_dir = run_dir / "seancer_layout_bundle"
+        if args.dry_run:
+            entry_str = str(args.entry or "main.lyk:main").strip()
+            e_file, e_name = entry_str.split(":", 1) if ":" in entry_str else (entry_str, "main")
+            bundle_info: dict[str, Any] = {
+                "bundle_dir": str(bundle_dir),
+                "entry_file": e_file.replace("\\", "/").lstrip("./"),
+                "entry_name": e_name.strip() or "main",
+                "staged_files": [],
+                "schematic_path": None,
+                "netlist_name": None,
+            }
+        else:
+            bundle_info = _stage_seancer_layout_bundle(
+                lay_dir, asm_dir, args.entry, bundle_dir, run_dir=run_dir
+            )
+            steps.append(
+                {
+                    "step": "stage_seancer_layout_bundle",
+                    "returncode": 0,
+                    "bundle_dir": str(bundle_dir),
+                    "staged_files": len(bundle_info["staged_files"]),
+                }
+            )
+
+        job_kind = str(layout_cfg.get("job_type") or "layout.laylark-build@1")
+        remote_pdk = str(layout_cfg.get("pdk") or (project.get("pdk") or {}).get("id") or "").strip()
+        extra_lay_params = layout_cfg.get("params") if isinstance(layout_cfg.get("params"), dict) else {}
+        lay_inputs: list[tuple[str, str]] = [("source", str(bundle_dir))]
+        if bundle_info.get("schematic_path"):
+            lay_inputs.append(("schematic", str(bundle_info["schematic_path"])))
+        lay_sets: list[tuple[str, str]] = []
+        if remote_pdk and "pdk" not in extra_lay_params:
+            lay_sets.append(("pdk", remote_pdk))
+        if bundle_info.get("entry_file") and "entry" not in extra_lay_params:
+            lay_sets.append(("entry", str(bundle_info["entry_file"])))
+        if bundle_info.get("entry_name") and "entry_name" not in extra_lay_params:
+            lay_sets.append(("entry_name", str(bundle_info["entry_name"])))
+        if getattr(args, "top_cell", None) and "top_cell" not in extra_lay_params:
+            lay_sets.append(("top_cell", str(args.top_cell).strip()))
+        if "check_level" not in extra_lay_params:
+            lay_sets.append(("check_level", "full"))
+        if max_check_work is not None and "max_check_work" not in extra_lay_params:
+            lay_sets.append(("max_check_work", str(max_check_work)))
+        if max_occurrences is not None and "max_occurrences" not in extra_lay_params:
+            lay_sets.append(("max_occurrences", str(max_occurrences)))
+        if "production" not in extra_lay_params:
+            lay_sets.append(("production", "true" if remote_use_production else "false"))
+        if "render" not in extra_lay_params:
+            lay_sets.append(("render", "true" if args.render else "false"))
+        if args.render:
+            if "render_theme" not in extra_lay_params:
+                lay_sets.append(("render_theme", str(getattr(args, "render_theme", None) or "light")))
+            if "render_annotate" not in extra_lay_params:
+                lay_sets.append(("render_annotate", "true"))
+        if bundle_info.get("netlist_name") and "netlist_name" not in extra_lay_params:
+            lay_sets.append(("netlist_name", str(bundle_info["netlist_name"])))
+        for k, v in extra_lay_params.items():
+            lay_sets.append((str(k), str(v)))
+
+        lay_submit_cfg = dict(layout_cfg)
+        lay_submit_cfg.setdefault("mode", "batch")
+
+        summary_seancer: dict[str, Any] = {
+            "schema": "plain-analog-layout-summary/1",
+            "stage": "layout",
+            "backend": "seancer",
+            "dry_run": args.dry_run,
+            "layout": lay_dir.name if lay_dir is not None else args.lay,
+            "pdk_pack_kind": pdk_pack_kind,
+            "pdk_maturity": configured_pdk_maturity,
+            "local_pdk_maturity": local_pdk_maturity,
+            "local_production": local_use_production,
+            "production": remote_use_production,
+            "run_dir": str(run_dir),
+            "bundle_dir": str(bundle_dir),
+            "layout_ref": None,
+            "layout_server_only": None,
+            "gds_sha256": None,
+            "build_summary": None,
+            "preview_png": None,
+            "steps": steps,
+        }
+
+        if getattr(args, "submit", False) and not args.dry_run:
+            seancer_bin = find_tool(str(layout_cfg.get("command") or "seancer"), None, prefix)
+            if not seancer_bin:
+                raise RuntimeError("seancer binary not found on PATH or --prefix / PLAIN_ANALOG_HOME.")
+            s_status, s_info, s_steps = _submit_seancer_job(
+                seancer_bin=seancer_bin,
+                job_kind=job_kind,
+                inputs=lay_inputs,
+                sets=lay_sets,
+                run_id=run_dir.name,
+                cfg=lay_submit_cfg,
+                wait=getattr(args, "wait", None),
+                fetch_mode=getattr(args, "fetch", "auto"),
+                fetch_dir=run_dir / "layout-out",
+                cwd=run_dir,
+                dry_run=False,
+                step_prefix="layout",
+                min_budget_cpu_min=getattr(args, "min_budget_cpu_min", None),
+                skip_usage_check=bool(getattr(args, "skip_usage_check", False)),
+            )
+            s_info["bundle"] = bundle_info
+            steps.extend(s_steps)
+            summary_seancer["remote"] = s_info
+            summary_seancer["status"] = s_status
+            summary_seancer["verified"] = s_status == "verified"
+            summary_seancer["ok"] = s_status == "verified"
+            summary_seancer["layout_ref"] = s_info.get("layout_ref")
+            summary_seancer["layout_server_only"] = s_info.get("layout_server_only")
+            summary_seancer["gds_sha256"] = s_info.get("gds_sha256")
+            summary_seancer["build_summary"] = s_info.get("build_summary")
+            if s_info.get("build_summary_path"):
+                summary_seancer["build_summary_path"] = s_info["build_summary_path"]
+            summary_seancer["preview_png"] = s_info.get("preview_png")
+            if s_status == "failed" and s_info.get("error"):
+                summary_seancer["error"] = str(s_info["error"])
+        else:
+            handoff_path = run_dir / "seancer-layout-handoff.json"
+            handoff_doc = {
+                "backend": "seancer",
+                "job_kind": job_kind,
+                "config": lay_submit_cfg,
+                "inputs": [{"name": k, "value": v} for k, v in lay_inputs],
+                "sets": [{"name": k, "value": v} for k, v in lay_sets],
+                "bundle": bundle_info,
+            }
+            if not args.dry_run:
+                handoff_path.write_text(
+                    json.dumps(handoff_doc, indent=2) + "\n", encoding="utf-8", newline="\n"
+                )
+            steps.append(
+                {"step": "layout_seancer_handoff", "returncode": 0, "handoff": str(handoff_path)}
+            )
+            summary_seancer["status"] = "dry_run" if args.dry_run else "handoff"
+            summary_seancer["verified"] = False
+            summary_seancer["ok"] = bool(args.dry_run)
+            summary_seancer["handoff"] = str(handoff_path)
+
+        for fname in ("layout-summary.json", "summary.json"):
+            (run_dir / fname).write_text(
+                json.dumps(summary_seancer, indent=2) + "\n", encoding="utf-8", newline="\n"
+            )
+        return summary_seancer
+
+    pdk_maturity = local_pdk_maturity
+    use_production = local_use_production
 
     ll = laylark_bin or "laylark"
     check_cmd = [ll, "check", "--config", str(eval_cfg), "--deep", "--json"]
@@ -2231,7 +2854,7 @@ def cmd_layout(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
             str(eval_cfg),
             "--annotate",
             "--theme",
-            "light",
+            str(getattr(args, "render_theme", None) or "light"),
             "--preset",
             "translucent",
             "-o",
@@ -2265,12 +2888,15 @@ def cmd_layout(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
     summary = {
         "schema": "plain-analog-layout-summary/1",
         "stage": "layout",
+        "backend": "local",
         "status": "dry_run" if args.dry_run else ("verified" if ok else "failed"),
         "verified": (not args.dry_run) and ok,
         "ok": ok,
         "dry_run": args.dry_run,
         "layout": lay_dir.name if lay_dir is not None else args.lay,
+        "pdk_pack_kind": pdk_pack_kind,
         "pdk_maturity": pdk_maturity,
+        "local_pdk_maturity": local_pdk_maturity,
         "production": use_production,
         "run_dir": str(run_dir),
         "build_dir": str(build_dir),
@@ -2283,9 +2909,10 @@ def cmd_layout(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
     }
     if layout_error:
         summary["error"] = layout_error
-    (run_dir / "layout-summary.json").write_text(
-        json.dumps(summary, indent=2) + "\n", encoding="utf-8", newline="\n"
-    )
+    for fname in ("layout-summary.json", "summary.json"):
+        (run_dir / fname).write_text(
+            json.dumps(summary, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
     return summary
 
 
@@ -2831,6 +3458,8 @@ def _verify_signoff_provenance(
     lay_run_data: dict[str, Any] | None = None
     if getattr(args, "lay_run", None):
         lay_run_dir = Path(args.lay_run).expanduser().resolve()
+        if not (lay_run_dir / "toa-run.json").is_file() and (lay_run_dir / "assemble" / "toa-run.json").is_file():
+            lay_run_dir = (lay_run_dir / "assemble").resolve()
         if not (lay_run_dir / "toa-run.json").is_file():
             raise ValueError(f"Signoff --lay-run directory missing toa-run.json: {lay_run_dir}")
     elif (build_dir.parent / "assemble" / "toa-run.json").is_file():
@@ -3207,15 +3836,60 @@ def _classify_stage_statuses(
 
 def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], prefix: str | None) -> dict[str, Any]:
     pdk_dir = resolve_pdk_dir(root, project, args.pdk_path, prefix)
+    pdk_pack_kind = resolve_pdk_pack_kind(pdk_dir)
     lib_dir = (root / (args.lib or (project.get("paths") or {}).get("toa_lib") or "toa-lib")).resolve()
     exe = project.get("execution") or {}
-    gds_path = Path(args.gds).resolve()
+    gds_path: Path | None = Path(args.gds).resolve() if getattr(args, "gds", None) else None
+    layout_ref: str | None = (getattr(args, "layout_ref", None) or "").strip() or None
+    layout_ref_gds_sha256: str | None = None
+    no_server_device_map = bool(getattr(args, "no_server_device_map", False))
+
+    if gds_path is None and layout_ref is None and getattr(args, "lay_run", None):
+        found_ref, lay_summary = _resolve_run_ref(
+            str(args.lay_run),
+            key="layout_ref",
+            summary_files=("summary.json", "layout-summary.json"),
+        )
+        if found_ref:
+            layout_ref = found_ref
+            if isinstance(lay_summary, dict) and isinstance(lay_summary.get("gds_sha256"), str):
+                layout_ref_gds_sha256 = lay_summary["gds_sha256"].strip() or None
+        elif isinstance(lay_summary, dict) and isinstance(lay_summary.get("gds"), str) and lay_summary["gds"].strip():
+            cand_gds = Path(lay_summary["gds"]).expanduser()
+            if cand_gds.is_file():
+                gds_path = cand_gds.resolve()
+        if gds_path is None and layout_ref is None:
+            raise ValueError(
+                f"--lay-run {args.lay_run!r} does not contain a 'layout_ref' or existing 'gds' in summary.json / layout-summary.json."
+            )
+
+    if gds_path is None and layout_ref is None:
+        raise ValueError(
+            "verify requires --gds <file>, or --layout-ref <ref> / --lay-run <dir> (when backend is 'seancer')."
+        )
+
+    need_drc = args.kind in ("drc", "both", "all")
+    need_lvs = args.kind in ("lvs", "both", "all")
+    need_pex = args.kind in ("pex", "all")
+
+    if gds_path is None:
+        for stage_name, active in (("drc", need_drc), ("lvs", need_lvs), ("pex", need_pex)):
+            if not active:
+                continue
+            st_backend = str((exe.get(stage_name) or {}).get("backend") or "pa-verify")
+            if st_backend != "seancer":
+                raise ValueError(
+                    f"--layout-ref / remote --lay-run without local --gds requires backend='seancer' "
+                    f"(stage '{stage_name}' is configured as {st_backend!r})."
+                )
 
     signoff_mode = bool(getattr(args, "signoff", False))
     signoff_ctx: dict[str, Any] | None = None
     if signoff_mode:
         if args.dry_run:
             raise ValueError("--signoff cannot be combined with --dry-run; real checked artifacts are required.")
+        if gds_path is None:
+            raise ValueError("--signoff requires a local --gds and checked build artifacts.")
         signoff_ctx = _verify_signoff_provenance(root=root, lib_dir=lib_dir, args=args, gds_path=gds_path)
 
     run_dir = make_run_dir(root, project, "verify", args.run_id)
@@ -3228,12 +3902,17 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
     lvs_stage_status: str | None = None
     pex_stage_status: str | None = None
 
-    if not gds_path.is_file() and not args.dry_run:
+    if gds_path is not None and not gds_path.is_file() and not args.dry_run:
         raise FileNotFoundError(f"GDS file not found: {gds_path}")
+    layout_input = layout_ref if layout_ref else str(gds_path)
     gds_sha256_initial = (
         signoff_ctx["gds_sha256"]
         if signoff_ctx is not None
-        else (_file_sha256(gds_path) if gds_path.is_file() else None)
+        else (
+            _file_sha256(gds_path)
+            if (gds_path is not None and gds_path.is_file())
+            else layout_ref_gds_sha256
+        )
     )
     if signoff_ctx is not None:
         steps.append(
@@ -3253,9 +3932,6 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
     failed = False
     drc_failed = False
     continue_on_drc_fail = bool(getattr(args, "continue_on_drc_fail", False))
-    need_drc = args.kind in ("drc", "both", "all")
-    need_lvs = args.kind in ("lvs", "both", "all")
-    need_pex = args.kind in ("pex", "all")
 
     if need_drc:
         drc_cfg = exe.get("drc") or {}
@@ -3370,7 +4046,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
             s_status, drc_result, s_steps = _submit_seancer_job(
                 seancer_bin=seancer_bin,
                 job_kind=job_kind,
-                inputs=[("layout", str(gds_path))],
+                inputs=[("layout", layout_input)],
                 sets=sets,
                 run_id=f"{run_dir.name}-drc",
                 cfg=drc_submit_cfg,
@@ -3391,7 +4067,16 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
             handoff = run_dir / f"{backend}-drc-handoff.json"
             if not args.dry_run:
                 handoff.write_text(
-                    json.dumps({"backend": backend, "config": drc_cfg, "gds": str(gds_path)}, indent=2) + "\n",
+                    json.dumps(
+                        {
+                            "backend": backend,
+                            "config": drc_cfg,
+                            "gds": str(gds_path) if gds_path is not None else None,
+                            "layout_ref": layout_ref,
+                        },
+                        indent=2,
+                    )
+                    + "\n",
                     encoding="utf-8",
                 )
             drc_result = {
@@ -3630,6 +4315,8 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                     sets.append(("top", args.top))
                 if subckt_name and subckt_name != args.top and "schematic_top" not in extra_lvs_params:
                     sets.append(("schematic_top", subckt_name))
+                if no_server_device_map and "device_map" not in extra_lvs_params:
+                    sets.append(("device_map", "false"))
                 for k, v in extra_lvs_params.items():
                     sets.append((str(k), str(v)))
                 lvs_submit_cfg = dict(lvs_cfg)
@@ -3638,7 +4325,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                     seancer_bin=seancer_bin,
                     job_kind=job_kind,
                     inputs=[
-                        ("layout", str(gds_path)),
+                        ("layout", layout_input),
                         ("schematic", str(netlist_path or f"<assembled.{lvs_ext}>")),
                     ],
                     sets=sets,
@@ -3678,12 +4365,14 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                                     else ("direct_schematic_exploratory" if args.schematic else "assembled_circuit_exploratory")
                                 ),
                                 "config": lvs_cfg,
-                                "gds": str(gds_path),
+                                "gds": str(gds_path) if gds_path is not None else None,
+                                "layout_ref": layout_ref,
                                 "gds_sha256": gds_sha256_initial,
                                 "schematic": str(netlist_path) if netlist_path else None,
                                 "cdl_sha256": cdl_sha256,
                                 "lvs_format": lvs_format,
                                 "device_map": device_map_info,
+                                "no_server_device_map": no_server_device_map,
                                 "top": args.top,
                                 "subckt": subckt_name,
                             },
@@ -3712,7 +4401,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 raise ValueError("Signoff derived CDL file changed on disk before PEX.")
         backend = pex_cfg.get("backend", "pa-verify")
         pex_netlist_path: Path | None = mapped_netlist_path
-        pex_stem = args.top or subckt_name or gds_path.stem
+        pex_stem = args.top or subckt_name or (gds_path.stem if gds_path is not None else "layout")
         pex_out = (
             Path(args.pex_out).expanduser().resolve()
             if args.pex_out
@@ -3771,6 +4460,8 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 sets.append(("top", args.top))
             if subckt_name and subckt_name != args.top and "schematic_top" not in extra_pex_params:
                 sets.append(("schematic_top", subckt_name))
+            if no_server_device_map and "device_map" not in extra_pex_params:
+                sets.append(("device_map", "false"))
             for k, v in extra_pex_params.items():
                 sets.append((str(k), str(v)))
             pex_submit_cfg = dict(pex_cfg)
@@ -3779,7 +4470,7 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 seancer_bin=seancer_bin,
                 job_kind=job_kind,
                 inputs=[
-                    ("layout", str(gds_path)),
+                    ("layout", layout_input),
                     ("schematic", str(pex_netlist_path or f"<assembled.{lvs_ext}>")),
                 ],
                 sets=sets,
@@ -3827,12 +4518,14 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                                 else ("direct_schematic_exploratory" if args.schematic else "assembled_circuit_exploratory")
                             ),
                             "config": pex_cfg,
-                            "gds": str(gds_path),
+                            "gds": str(gds_path) if gds_path is not None else None,
+                            "layout_ref": layout_ref,
                             "gds_sha256": gds_sha256_initial,
                             "schematic": str(pex_netlist_path) if pex_netlist_path else None,
                             "cdl_sha256": cdl_sha256,
                             "lvs_format": lvs_format,
                             "device_map": device_map_info,
+                            "no_server_device_map": no_server_device_map,
                             "top": args.top,
                             "subckt": subckt_name,
                             "mode": handoff_mode,
@@ -3934,8 +4627,11 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
         "source_cell": signoff_ctx["source_cell"] if signoff_ctx is not None else None,
         "logical_root_id": signoff_ctx["logical_root_id"] if signoff_ctx is not None else None,
         "gen_id": signoff_ctx["gen_id"] if signoff_ctx is not None else None,
-        "gds": str(gds_path),
+        "gds": str(gds_path) if gds_path is not None else None,
+        "layout_ref": layout_ref,
         "gds_sha256": gds_sha256_initial,
+        "pdk_pack_kind": pdk_pack_kind,
+        "no_server_device_map": no_server_device_map,
         "cdl": str(mapped_netlist_path) if mapped_netlist_path is not None else None,
         "cdl_sha256": cdl_sha256,
         "device_map": (
@@ -3989,9 +4685,23 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
     }
     if continue_on_drc_fail:
         summary["continue_on_drc_fail"] = True
-    (run_dir / "verify-summary.json").write_text(
-        json.dumps(summary, indent=2) + "\n", encoding="utf-8", newline="\n"
-    )
+    if layout_ref:
+        summary["layout_ref"] = layout_ref
+    if isinstance(pex_result, dict):
+        if pex_result.get("pex_ref"):
+            summary["pex_ref"] = pex_result["pex_ref"]
+        if "pex_server_only" in pex_result:
+            summary["pex_server_only"] = pex_result["pex_server_only"]
+        if pex_result.get("pex_archive_sha256"):
+            summary["pex_archive_sha256"] = pex_result["pex_archive_sha256"]
+        if pex_result.get("pex_summary") is not None:
+            summary["pex_summary"] = pex_result["pex_summary"]
+        if pex_result.get("pex_summary_path"):
+            summary["pex_summary_path"] = pex_result["pex_summary_path"]
+    for fname in ("verify-summary.json", "summary.json"):
+        (run_dir / fname).write_text(
+            json.dumps(summary, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
     return summary
 
 
@@ -4060,6 +4770,27 @@ def main(argv: list[str] | None = None) -> int:
         help="Remove downloaded *.tar.gz raw waveform archives after analyze.py succeeds.",
     )
     p_sim.add_argument(
+        "--pex-ref",
+        default=None,
+        help="Remote Seancer server_only pex_archive ref (<server>:<kind>/<task_id>/pex.tar.gz) for post-layout sim.spectre@1.",
+    )
+    p_sim.add_argument(
+        "--pex-run",
+        default=None,
+        help="Prior verify run directory (summary.json / verify-summary.json) to auto-discover pex_ref for post-layout sim.",
+    )
+    p_sim.add_argument(
+        "--pex-top",
+        default=None,
+        help="Optional subcircuit name inside pex_archive forwarded as --set pex_top=<subckt>.",
+    )
+    p_sim.add_argument(
+        "--pex-include",
+        choices=("auto", "manual"),
+        default=None,
+        help="Optional PEX include mode forwarded as --set pex_include=auto|manual.",
+    )
+    p_sim.add_argument(
         "--allow-analyze",
         action="store_true",
         help="Explicit opt-in to execute tbn analysis.entry after human review.",
@@ -4074,18 +4805,64 @@ def main(argv: list[str] | None = None) -> int:
     p_lay.add_argument("--lib", default=None, help="TOA library directory.")
     p_lay.add_argument("--mount", action="append", default=[], help="Extra slot mount SLOT=DIR.")
     p_lay.add_argument("--run-id", default=None, help="Unique run ID under runs/.")
-    p_lay.add_argument("--render", action="store_true", help="Also render preview.png with laylark render.")
+    p_lay.add_argument(
+        "--backend",
+        choices=("local", "seancer"),
+        default=None,
+        help="Layout execution backend: local or seancer (default: execution.layout.backend or local).",
+    )
+    p_lay.add_argument("--top-cell", default=None, help="Optional top cell name passed as --set top_cell=... for remote layout.laylark-build@1.")
+    p_lay.add_argument("--render", action="store_true", help="Also render preview.png with laylark render (or remote render=true).")
+    p_lay.add_argument(
+        "--render-theme",
+        choices=("dark", "light"),
+        default="light",
+        help="Preview render theme (default: light).",
+    )
     p_lay.add_argument("--styles", default=None, help="Optional custom Laylark styles JSON for --render.")
     p_lay.add_argument(
         "--production",
         action="store_true",
-        help="Force Laylark --production (rejects placeholder roots even if pdk.maturity is placeholder).",
+        help="Force Laylark --production (or remote production=true on seancer; never applied to local stub PDK check).",
     )
     p_lay.add_argument(
         "--max-check-work",
         type=int,
         default=None,
-        help="Optional Laylark assertion work budget forwarded as --max-check-work <N> to build --check and assert (overrides execution.layout.max_check_work).",
+        help="Optional Laylark assertion work budget forwarded as --max-check-work <N> (overrides execution.layout.max_check_work).",
+    )
+    p_lay.add_argument(
+        "--max-occurrences",
+        type=int,
+        default=None,
+        help="Optional Laylark occurrence limit forwarded as --set max_occurrences=<N> to layout.laylark-build@1.",
+    )
+    p_lay.add_argument(
+        "--submit",
+        action="store_true",
+        help="Opt-in live remote submission when layout backend is seancer (default emits safe handoff JSON and exits 2).",
+    )
+    p_lay.add_argument(
+        "--wait",
+        default=None,
+        help="Wait budget passed to `seancer run --wait` when --submit is set (e.g. 30s, 10m, inf, 0).",
+    )
+    p_lay.add_argument(
+        "--fetch",
+        choices=("none", "auto", "all"),
+        default="auto",
+        help="Result fetch policy for `seancer result --fetch` after terminal success (default: auto).",
+    )
+    p_lay.add_argument(
+        "--min-budget-cpu-min",
+        type=float,
+        default=None,
+        help="Minimum Seancer compute balance (cpu-min) required before --submit.",
+    )
+    p_lay.add_argument(
+        "--skip-usage-check",
+        action="store_true",
+        help="Skip pre-flight `seancer usage` quota check before --submit.",
     )
     p_lay.add_argument("--dry-run", action="store_true", help="Preview assembly and commands only.")
     p_lay.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output.")
@@ -4097,7 +4874,21 @@ def main(argv: list[str] | None = None) -> int:
         default="both",
         help="Verification stages: drc, lvs, both (drc+lvs), pex (2.5D RC extraction), or all (drc+lvs+pex).",
     )
-    p_ver.add_argument("--gds", required=True, help="Path to built layout GDS.")
+    p_ver.add_argument(
+        "--gds",
+        default=None,
+        help="Path to local built layout GDS (omit when using --layout-ref or remote --lay-run with backend=seancer).",
+    )
+    p_ver.add_argument(
+        "--layout-ref",
+        default=None,
+        help="Remote Seancer server_only layout ref (<server>:<kind>/<task_id>/layout.gds) for Calibre DRC/LVS/PEX without local GDS.",
+    )
+    p_ver.add_argument(
+        "--no-server-device-map",
+        action="store_true",
+        help="Disable server-side device_map.json translation on Seancer Calibre LVS/PEX (--set device_map=false).",
+    )
     p_ver.add_argument("--ckt", default=None, help="TOA ckt object for LVS schematic assembly.")
     p_ver.add_argument(
         "--lay",
@@ -4127,7 +4918,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument(
         "--lay-run",
         default=None,
-        help="Optional `toa lay assemble` directory (toa-run.json) for assembly hash cross-checking in --signoff.",
+        help="Prior layout run directory: auto-discovers remote layout_ref when --gds is omitted, or cross-checks toa-run.json in --signoff.",
     )
     p_ver.add_argument("--lib", default=None, help="TOA library directory.")
     p_ver.add_argument("--top", default=None, help="Top cell name for DRC/LVS.")
@@ -4242,6 +5033,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {st['step']}: rc={st['returncode']}")
         if out.get("analysis_skipped"):
             print(f"  [note] {out['analysis_skipped']}")
+        for warn in out.get("warnings") or []:
+            print(f"  [warning] {warn}")
         if out.get("error"):
             print(f"  [ERROR] {out['error']}")
     if status in ("verified", "dry_run"):
