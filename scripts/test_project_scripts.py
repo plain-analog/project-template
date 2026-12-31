@@ -698,10 +698,24 @@ class TestCheckProject(unittest.TestCase):
                         "maturity": "placeholder",
                         "toa": {
                             "laylark_tech": pdk_hash,
+                            "object_path": f"toa/{pdk_hash}",
                             "library_root": "toa",
-                            "source_list": "toa/library.source.jsonl",
+                            "label": "demo-pdk-tech",
                         },
                     }
+                )
+                + "\n",
+            )
+            _write_lf(pdk_dir / "toa" / pdk_hash / "toa.yaml", "toa: 1\ntype: lay\ntitle: demo-pdk-tech\nlicense: MIT\n")
+            _write_lf(pdk_dir / "toa" / pdk_hash / "lay.yaml", "kind: laylark\nlanguage: laylark_0_2\n")
+            parent_list = pdks_root / "library.source.jsonl"
+            _write_lf(
+                parent_list,
+                "\n".join(
+                    [
+                        json.dumps({"toa": "source/2"}),
+                        json.dumps({"object": pdk_hash, "sources": [{"local": f"demo-pdk/toa/{pdk_hash}"}], "latest": True}),
+                    ]
                 )
                 + "\n",
             )
@@ -758,40 +772,39 @@ class TestCheckProject(unittest.TestCase):
             )
             toa_shim = _make_shim(tmp / "bin", "toa", mock_toa)
 
-            # 1. External concrete PDK lay_<hash>: passes -w <pdk>/toa/library.source.jsonl and NO --mount
-            res_ext = check_project.check_repo(
+            # 1. Priority 1 (pdks v0.3.0): parent <pdks_root>/library.source.jsonl wins over nested <pdk>/toa/library.source.jsonl; NO --mount
+            res_root = check_project.check_repo(
                 root, str(toa_shim), "__none__", "__none__", pdk_override=str(pdk_dir)
             )
-            self.assertTrue(res_ext["ok"], res_ext["errors"])
-            tv_ext = res_ext["checks"]["toa_verify"]
-            self.assertEqual(tv_ext["mounts"], [])
-            self.assertEqual(tv_ext["workspaces"], [str(pdk_toa_list.resolve())])
+            self.assertTrue(res_root["ok"], res_root["errors"])
+            tv_root = res_root["checks"]["toa_verify"]
+            self.assertEqual(tv_root["mounts"], [])
+            self.assertEqual(tv_root["workspaces"], [str(parent_list.resolve())])
             calls = [json.loads(ln) for ln in log_toa.read_text(encoding="utf-8").splitlines()]
-            verify_ext = calls[-1]
-            self.assertIn("-w", verify_ext)
-            self.assertIn(str(pdk_toa_list.resolve()), verify_ext)
-            self.assertNotIn("--mount", verify_ext)
+            verify_root = calls[-1]
+            self.assertIn("-w", verify_root)
+            self.assertIn(str(parent_list.resolve()), verify_root)
+            self.assertNotIn("--mount", verify_root)
 
-            # 2. Fallback to parent <pdks_root>/library.source.jsonl when <pdk>/toa/library.source.jsonl is absent
-            pdk_toa_list.unlink()
-            parent_list = pdks_root / "library.source.jsonl"
-            _write_lf(
-                parent_list,
-                "\n".join(
-                    [
-                        json.dumps({"toa": "source/2"}),
-                        json.dumps({"object": pdk_hash, "sources": [{"local": f"demo-pdk/toa/{pdk_hash}"}], "latest": True}),
-                    ]
-                )
-                + "\n",
-            )
-            res_par = check_project.check_repo(
+            # 2. Priority 2 (legacy fallback): falls back to <pdk>/toa/library.source.jsonl when parent list is absent
+            parent_list.unlink()
+            res_leg = check_project.check_repo(
                 root, str(toa_shim), "__none__", "__none__", pdk_override=str(pdk_dir)
             )
-            self.assertTrue(res_par["ok"], res_par["errors"])
-            self.assertEqual(res_par["checks"]["toa_verify"]["workspaces"], [str(parent_list.resolve())])
+            self.assertTrue(res_leg["ok"], res_leg["errors"])
+            self.assertEqual(res_leg["checks"]["toa_verify"]["workspaces"], [str(pdk_toa_list.resolve())])
 
-            # 3. Self-contained library (bundles pdk_hash inside toa-lib): passes neither -w nor --mount
+            # 3. Priority 3 (standalone unpacked PDK): neither parent nor nested library.source.jsonl exists;
+            #    falls back to -w <pdk>/toa directory resolved from pdk.json -> toa.{laylark_tech, object_path}
+            pdk_toa_list.unlink()
+            res_lone = check_project.check_repo(
+                root, str(toa_shim), "__none__", "__none__", pdk_override=str(pdk_dir)
+            )
+            self.assertTrue(res_lone["ok"], res_lone["errors"])
+            self.assertEqual(res_lone["checks"]["toa_verify"]["workspaces"], [str((pdk_dir / "toa").resolve())])
+            self.assertEqual(res_lone["checks"]["toa_verify"]["mounts"], [])
+
+            # 4. Self-contained library (bundles pdk_hash inside toa-lib): passes neither -w nor --mount
             _write_lf(root / "toa-lib" / pdk_hash / "toa.yaml", "toa: 1\ntype: lay\ntitle: demo-tech\nlicense: MIT\n")
             _write_lf(root / "toa-lib" / pdk_hash / "lay.yaml", "kind: laylark\nlanguage: laylark_0_2\n")
             res_self = check_project.check_repo(
@@ -816,6 +829,10 @@ class TestCheckProject(unittest.TestCase):
         self.assertGreaterEqual(res["checks"]["toa_hygiene"]["objects_checked"], 9)
 
         ex_dir = REPO_ROOT / "examples" / "ota-5t-mock"
+        ex_ga = ex_dir / ".gitattributes"
+        self.assertTrue(ex_ga.is_file())
+        self.assertEqual(ex_ga.read_bytes(), b"* -text\n")
+
         lib_src = ex_dir / "library.source.jsonl"
         self.assertTrue(lib_src.is_file())
         raw = lib_src.read_bytes()
@@ -834,6 +851,20 @@ class TestCheckProject(unittest.TestCase):
             local_path = objs[required_obj]["sources"][0]["local"]
             self.assertEqual(local_path, required_obj)
             self.assertNotIn("\\", local_path)
+
+        # All 9 sidecar *.source.jsonl files must be published (no residual local sources, LF-only)
+        sidecars = sorted(p for p in ex_dir.glob("*.source.jsonl") if p.name != "library.source.jsonl")
+        self.assertEqual(len(sidecars), 9)
+        for sc in sidecars:
+            sc_bytes = sc.read_bytes()
+            self.assertNotIn(b"\r", sc_bytes, f"CR byte in {sc.name}")
+            for ln in sc_bytes.decode("utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                rec = json.loads(ln)
+                for src in rec.get("sources") or []:
+                    self.assertNotIn("local", src, f"Residual local source in {sc.name}: {rec}")
+                    self.assertIn("git", src, f"Expected git source in {sc.name}: {rec}")
 
 
 class TestRunFlow(unittest.TestCase):
@@ -4219,10 +4250,24 @@ class TestRunFlow(unittest.TestCase):
                         "maturity": "placeholder",
                         "toa": {
                             "laylark_tech": pdk_hash,
+                            "object_path": f"toa/{pdk_hash}",
                             "library_root": "toa",
-                            "source_list": "toa/library.source.jsonl",
+                            "label": "demo-pdk-tech",
                         },
                     }
+                )
+                + "\n",
+            )
+            _write_lf(pdk_dir / "toa" / pdk_hash / "toa.yaml", "toa: 1\ntype: lay\ntitle: demo-pdk-tech\nlicense: MIT\n")
+            _write_lf(pdk_dir / "toa" / pdk_hash / "lay.yaml", "kind: laylark\nlanguage: laylark_0_2\n")
+            parent_list = pdks_root / "library.source.jsonl"
+            _write_lf(
+                parent_list,
+                "\n".join(
+                    [
+                        json.dumps({"toa": "source/2"}),
+                        json.dumps({"object": pdk_hash, "sources": [{"local": f"demo-pdk/toa/{pdk_hash}"}], "latest": True}),
+                    ]
                 )
                 + "\n",
             )
@@ -4240,7 +4285,7 @@ class TestRunFlow(unittest.TestCase):
             _write_lf(pdk_dir / "frontend" / "models" / "models.lib", "* models\n")
             _write_lf(root / "toa-lib" / "library.source.jsonl", json.dumps({"toa": "source/2"}) + "\n")
 
-            # 1. Project-root workspace.source.jsonl (external=False) uses POSIX forward-slash include records
+            # 1. Priority 1 (pdks v0.3.0): project-root workspace.source.jsonl prefers parent <pdks_root>/library.source.jsonl
             root_ws = run_flow.write_workspace_list(root, pdk_dir, root=root, external=False)
             self.assertEqual(root_ws, root / "workspace.source.jsonl")
             ws_bytes = root_ws.read_bytes()
@@ -4250,7 +4295,7 @@ class TestRunFlow(unittest.TestCase):
             self.assertEqual(ws_recs[0], {"toa": "source/2"})
             self.assertEqual(
                 ws_recs[1],
-                {"include": "library.source.jsonl", "sources": [{"local": (pdk_dir / "toa").resolve().as_posix()}]},
+                {"include": "library.source.jsonl", "sources": [{"local": pdks_root.resolve().as_posix()}]},
             )
             self.assertEqual(
                 ws_recs[2],
@@ -4258,24 +4303,40 @@ class TestRunFlow(unittest.TestCase):
             )
             root_ws.unlink()
 
-            # 2. Fallback to parent <pdks_root>/library.source.jsonl when <pdk>/toa/library.source.jsonl is absent
-            pdk_toa_list.unlink()
-            parent_list = pdks_root / "library.source.jsonl"
-            _write_lf(parent_list, json.dumps({"toa": "source/2"}) + "\n")
-            root_ws_par = run_flow.write_workspace_list(root, pdk_dir, root=root, external=False)
-            ws_par_recs = [json.loads(ln) for ln in root_ws_par.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(
-                ws_par_recs[1],
-                {"include": "library.source.jsonl", "sources": [{"local": pdks_root.resolve().as_posix()}]},
-            )
-            root_ws_par.unlink()
+            # 2. Priority 2 (legacy fallback): falls back to nested <pdk>/toa/library.source.jsonl when parent list is absent
             parent_list.unlink()
+            root_ws_leg = run_flow.write_workspace_list(root, pdk_dir, root=root, external=False)
+            ws_leg_recs = [json.loads(ln) for ln in root_ws_leg.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(
+                ws_leg_recs[1],
+                {"include": "library.source.jsonl", "sources": [{"local": (pdk_dir / "toa").resolve().as_posix()}]},
+            )
+            root_ws_leg.unlink()
+
+            # 3. Priority 3 (standalone unpacked single-PDK): neither parent nor nested library.source.jsonl exists;
+            #    writes a Spec 5.1 single-object record pointing to <pdk_posix>/toa/lay_<hash> (no 'latest' key)
+            pdk_toa_list.unlink()
+            root_ws_lone = run_flow.write_workspace_list(root, pdk_dir, root=root, external=False)
+            ws_lone_bytes = root_ws_lone.read_bytes()
+            self.assertNotIn(b"\\", ws_lone_bytes)
+            ws_lone_recs = [json.loads(ln) for ln in ws_lone_bytes.decode("utf-8").splitlines()]
+            self.assertEqual(
+                ws_lone_recs[1],
+                {
+                    "object": pdk_hash,
+                    "sources": [{"local": (pdk_dir / "toa" / pdk_hash).resolve().as_posix()}],
+                },
+            )
+            self.assertNotIn("latest", ws_lone_recs[1])
+            root_ws_lone.unlink()
+
+            # Restore pdks v0.3.0 parent list only (no nested toa/library.source.jsonl) for layout run test
             _write_lf(
-                pdk_toa_list,
+                parent_list,
                 "\n".join(
                     [
                         json.dumps({"toa": "source/2"}),
-                        json.dumps({"object": pdk_hash, "sources": [{"local": pdk_hash}], "latest": True}),
+                        json.dumps({"object": pdk_hash, "sources": [{"local": f"demo-pdk/toa/{pdk_hash}"}], "latest": True}),
                     ]
                 )
                 + "\n",
@@ -4397,7 +4458,7 @@ class TestRunFlow(unittest.TestCase):
             self.assertIn("-w", seen["args"])
             ws_parsed = [json.loads(ln) for ln in seen["ws_lines"]]
             self.assertIn(
-                {"include": "library.source.jsonl", "sources": [{"local": (pdk_dir / "toa").resolve().as_posix()}]},
+                {"include": "library.source.jsonl", "sources": [{"local": pdks_root.resolve().as_posix()}]},
                 ws_parsed,
             )
             self.assertIn(

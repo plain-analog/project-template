@@ -1,2 +1,2 @@
 {"toa": "source/2"}
-{"object": "lay_d9a871c2c6b700746f41b89b8e07bf884bcaf3aa", "label": "mock180-tech.g1", "license": "MIT"}
+{"object": "lay_d9a871c2c6b700746f41b89b8e07bf884bcaf3aa", "label": "mock180-tech.g1", "license": "MIT", "sources": [{"git": "https://github.com/plain-analog/project-template.git", "path": "examples/ota-5t-mock/lay_d9a871c2c6b700746f41b89b8e07bf884bcaf3aa"}]}

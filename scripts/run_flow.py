@@ -39,6 +39,7 @@ from check_project import (  # noqa: E402
     parse_simple_yaml,
     resolve_pdk_dir,
     resolve_pdk_pack_kind,
+    resolve_pdk_toa_object,
     resolve_pdk_toa_source_list,
     resolve_prefix,
 )
@@ -308,8 +309,27 @@ def write_workspace_list(
             )
         )
 
-    # 1. Active PDK TOA library list (<pdk>/toa/library.source.jsonl or <pdks_root>/library.source.jsonl)
-    _add_include(resolve_pdk_toa_source_list(pdk_dir))
+    # 1. Active PDK TOA library list (v0.3.0 root <pdks_root>/library.source.jsonl -> legacy <pdk>/toa/library.source.jsonl)
+    #    or standalone single-object source/2 record (<pdk_posix>/toa/lay_<40-hex>) when unpacked in isolation
+    pdk_toa_src = resolve_pdk_toa_source_list(pdk_dir)
+    if pdk_toa_src is not None:
+        _add_include(pdk_toa_src)
+    else:
+        pdk_toa_obj = resolve_pdk_toa_object(pdk_dir)
+        if pdk_toa_obj is not None:
+            obj_path = Path(pdk_toa_obj["path"]).resolve()
+            if obj_path != ws_base and ws_base in obj_path.parents:
+                obj_local = obj_path.relative_to(ws_base).as_posix()
+            else:
+                obj_local = obj_path.as_posix()
+            lines.append(
+                json.dumps(
+                    {
+                        "object": pdk_toa_obj["object"],
+                        "sources": [{"local": obj_local}],
+                    }
+                )
+            )
 
     # 2. Project root and library source lists (root/library.source.jsonl, lib_dir/library.source.jsonl, toa-lib/library.source.jsonl)
     if root is not None:

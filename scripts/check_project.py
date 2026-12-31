@@ -448,9 +448,14 @@ def _resolve_pdk_native_root(pdk_dir: Path | None) -> Path | None:
 
 
 def resolve_pdk_toa_source_list(pdk_dir: Path | None) -> Path | None:
-    """Resolve active PDK's TOA source list (<pdk>/toa/library.source.jsonl or <pdks_root>/library.source.jsonl)."""
+    """Resolve active PDK's TOA library list (v0.3.0 root <pdks_root>/library.source.jsonl -> legacy <pdk>/toa/library.source.jsonl)."""
     if not pdk_dir or not pdk_dir.is_dir():
         return None
+    # Priority 1: pdks v0.3.0 single-root library.source.jsonl (shared across pdks repo root and <prefix>/pdks/)
+    parent_list = pdk_dir.parent / "library.source.jsonl"
+    if parent_list.is_file():
+        return parent_list.resolve()
+    # Priority 2: backwards-compatible fallback to per-PDK pdk.json -> toa.source_list or <pdk>/toa/library.source.jsonl
     pdk_json = pdk_dir / "pdk.json"
     if pdk_json.is_file():
         try:
@@ -477,9 +482,57 @@ def resolve_pdk_toa_source_list(pdk_dir: Path | None) -> Path | None:
     default_toa_list = pdk_dir / "toa" / "library.source.jsonl"
     if default_toa_list.is_file():
         return default_toa_list.resolve()
-    parent_list = pdk_dir.parent / "library.source.jsonl"
-    if parent_list.is_file():
-        return parent_list.resolve()
+    return None
+
+
+def resolve_pdk_toa_object(pdk_dir: Path | None) -> dict[str, Any] | None:
+    """Resolve a standalone PDK's concrete TOA lay_<40-hex> object directory when no library.source.jsonl exists."""
+    if not pdk_dir or not pdk_dir.is_dir():
+        return None
+    obj_id = ""
+    obj_rel = ""
+    lib_root_rel = "toa"
+    label: str | None = None
+    pdk_json = pdk_dir / "pdk.json"
+    if pdk_json.is_file():
+        try:
+            meta = json.loads(pdk_json.read_text(encoding="utf-8"))
+            toa_meta = meta.get("toa")
+            if isinstance(toa_meta, dict):
+                obj_id = str(toa_meta.get("laylark_tech") or "").strip()
+                obj_rel = str(toa_meta.get("object_path") or "").strip()
+                raw_root = str(toa_meta.get("library_root") or "").strip()
+                if raw_root:
+                    lib_root_rel = raw_root
+                raw_label = str(toa_meta.get("label") or "").strip()
+                if raw_label:
+                    label = raw_label
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    if obj_rel:
+        cand = Path(obj_rel).expanduser()
+        if not cand.is_absolute():
+            cand = (pdk_dir / cand).resolve()
+        if cand.is_dir() and (cand / "toa.yaml").is_file():
+            resolved_id = obj_id if SEALED_LAY_RE.fullmatch(obj_id) else (cand.name if SEALED_LAY_RE.fullmatch(cand.name) else "")
+            if resolved_id:
+                return {"object": resolved_id, "path": cand.resolve(), "label": label}
+
+    if SEALED_LAY_RE.fullmatch(obj_id):
+        for rel_base in (lib_root_rel, "toa"):
+            cand = (pdk_dir / rel_base / obj_id).resolve()
+            if cand.is_dir() and (cand / "toa.yaml").is_file():
+                return {"object": obj_id, "path": cand.resolve(), "label": label}
+
+    toa_dir = (pdk_dir / lib_root_rel).resolve()
+    if toa_dir.is_dir():
+        lay_dirs = sorted(
+            d for d in toa_dir.iterdir()
+            if d.is_dir() and SEALED_LAY_RE.fullmatch(d.name) and (d / "toa.yaml").is_file()
+        )
+        if len(lay_dirs) == 1:
+            return {"object": lay_dirs[0].name, "path": lay_dirs[0].resolve(), "label": label}
     return None
 
 
@@ -1028,6 +1081,7 @@ def check_repo(
         pdk_laylark_root = _resolve_pdk_laylark_root(pdk_dir) if has_mount else None
         pdk_native_root = _resolve_pdk_native_root(pdk_dir) if has_mount else None
         pdk_toa_source_list = resolve_pdk_toa_source_list(pdk_dir)
+        pdk_toa_object = resolve_pdk_toa_object(pdk_dir) if pdk_toa_source_list is None else None
 
         toa_results: list[dict[str, Any]] = []
         reported_mounts: list[str] = []
@@ -1044,18 +1098,20 @@ def check_repo(
 
             lib_workspaces: list[str] = []
             missing_lay_refs = _lib_missing_concrete_lay_refs(lib_dir)
-            if missing_lay_refs and pdk_toa_source_list is not None:
-                ws_str = str(pdk_toa_source_list)
-                lib_workspaces.append(ws_str)
-                if pdk_dir is not None:
-                    parent_list = (pdk_dir.parent / "library.source.jsonl").resolve()
-                    if parent_list.is_file() and parent_list != pdk_toa_source_list.resolve():
+            if missing_lay_refs and pdk_dir is not None:
+                if pdk_toa_source_list is not None:
+                    ws_str = str(pdk_toa_source_list)
+                    lib_workspaces.append(ws_str)
+                    legacy_list = (pdk_dir / "toa" / "library.source.jsonl").resolve()
+                    if legacy_list.is_file() and legacy_list != pdk_toa_source_list.resolve():
                         try:
                             pdk_list_txt = pdk_toa_source_list.read_text(encoding="utf-8", errors="replace")
                         except OSError:
                             pdk_list_txt = ""
                         if any(ref not in pdk_list_txt for ref in missing_lay_refs):
-                            lib_workspaces.append(str(parent_list))
+                            lib_workspaces.append(str(legacy_list))
+                elif pdk_toa_object is not None:
+                    lib_workspaces.append(str(Path(pdk_toa_object["path"]).parent.resolve()))
             for ws_item in lib_workspaces:
                 if ws_item not in reported_workspaces:
                     reported_workspaces.append(ws_item)

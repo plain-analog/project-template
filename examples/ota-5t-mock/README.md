@@ -1,6 +1,6 @@
 # Reference Example: 5-Transistor Differential OTA (`ota-5t-mock`)
 
-A complete, self-contained, cryptographically sealed **TOA 0.3** reference library demonstrating the full PlainAnalog open-source analog IC flow on a 5-transistor CMOS operational transconductance amplifier (`ota_5t`) targeting the clean-room MIT **`mock180`** reference PDK (`1P4M`, `dbu = 1 * nm`, `grid = 5 * nm`, `vdd = 1.8 V`, `maturity: placeholder`). Because this example bundles the sealed `mock180` technology object (`lay_d9a871c2c6b700746f41b89b8e07bf884bcaf3aa`) and `library.source.jsonl`, opening `examples/ota-5t-mock/` directly in TOA Viewer resolves `@pdk` and renders the layout via **Open Laylark** with zero mount dialogs.
+A complete, self-contained, cryptographically sealed **TOA 0.3** reference library demonstrating the full PlainAnalog open-source analog IC flow on a 5-transistor CMOS operational transconductance amplifier (`ota_5t`) targeting the clean-room MIT **`mock180`** reference PDK (`1P4M`, `dbu = 1 * nm`, `grid = 5 * nm`, `vdd = 1.8 V`, `maturity: placeholder`). Because this example bundles the sealed `mock180` technology object (`lay_d9a871c2c6b700746f41b89b8e07bf884bcaf3aa`) and `library.source.jsonl`, opening `examples/ota-5t-mock/` directly in TOA Viewer resolves `@pdk` and renders the layout via **Open Laylark** with zero mount dialogs. In TOA Viewer, click **Open RNL** on **`tpl_1952bb5aed6aa41bb082e4be64954ba383cfc968`** to drill directly from `X0` in `tb_ac.sp` into the `ota_5t.sp` schematic (opening `tbn` alone displays `X0` only as its `ifc/symbol.rnl` symbol).
 
 ## Sealed TOA 0.3 Objects
 
@@ -51,8 +51,9 @@ A complete, self-contained, cryptographically sealed **TOA 0.3** reference libra
 With `plain-analog/tools` + `mock180` installed at `$PLAIN_ANALOG_HOME`:
 
 ```sh
-# 1. Verify all 9 sealed TOA objects (no --mount required) and Format 3 RNL library
-toa --offline --no-workspace verify --types --rnl-path "$PLAIN_ANALOG_HOME/pdks/mock180/frontend/symbols" --json examples/ota-5t-mock
+# 1. Verify all 9 sealed TOA objects (no --mount required), library check, and Format 3 RNL library
+toa --offline check examples/ota-5t-mock --types --json
+toa --offline --no-workspace verify --types --json examples/ota-5t-mock
 toa --offline --no-workspace export rnl examples/ota-5t-mock -o examples/ota-5t-mock/library.rnl.json --json
 rnl check --manifest examples/ota-5t-mock/library.rnl.json --entry ckt_91e786c2c219a94c85650ac70f0899eeba6e737c/ota_5t.sp --offline
 rnl check --manifest examples/ota-5t-mock/library.rnl.json --entry tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4/tb_ac.sp --offline

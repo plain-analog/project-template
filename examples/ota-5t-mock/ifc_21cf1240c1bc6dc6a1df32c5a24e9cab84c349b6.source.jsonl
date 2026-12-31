@@ -1,2 +1,2 @@
 {"toa": "source/2"}
-{"object": "ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6", "label": "ota-5t", "license": "MIT"}
+{"object": "ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6", "label": "ota-5t", "license": "MIT", "sources": [{"git": "https://github.com/plain-analog/project-template.git", "path": "examples/ota-5t-mock/ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6"}]}
