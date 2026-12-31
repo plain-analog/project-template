@@ -46,8 +46,10 @@ A plain-text, AI-native analog and mixed-signal (AMS) IC project template built 
    ```
 3. **Inspect the sealed reference 5T-OTA example (`examples/ota-5t-mock/`)**:
    ```sh
-   toa --offline --no-workspace verify --types --json examples/ota-5t-mock
-   rnl check examples/ota-5t-mock/ckt_18cda3144850e9bbc542b6b522ff85e781fef884/ota_5t.sp
+   toa --offline --no-workspace verify --types --mount pdk="$PLAIN_ANALOG_HOME/pdks/mock180/backend/laylark/tech" --json examples/ota-5t-mock
+   rnl check --manifest examples/ota-5t-mock/library.rnl.json --entry ckt_91e786c2c219a94c85650ac70f0899eeba6e737c/ota_5t.sp --offline
+   rnl check --manifest examples/ota-5t-mock/library.rnl.json --entry tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4/tb_ac.sp --offline
+   python scripts/check_project.py --prefix "$PLAIN_ANALOG_HOME" --strict-rnl
    ```
 4. **Customize for your project**:
    - Edit `project.yaml`, `PROJECT_BRIEF.md`, and `specs/targets.yaml`.

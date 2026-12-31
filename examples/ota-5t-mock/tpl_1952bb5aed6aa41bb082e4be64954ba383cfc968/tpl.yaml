@@ -1,0 +1,20 @@
+configs:
+  ac_op:
+    tbn: tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4
+    dut: ckt_91e786c2c219a94c85650ac70f0899eeba6e737c
+    parameters: {vdd: 1.8, vcm: 0.9, ibias: 4.0e-5, cload: 1.0e-12}
+    requirements:
+      dc_gain_db: {min: 30.0}
+      ugbw_hz: {min: 2.0e+7}
+      phase_margin_deg: {min: 60.0}
+      idd_a: {max: 1.0e-4}
+      vout_dc_v: {min: 0.4, max: 1.4}
+  tt: {models: [{file: models.lib, section: tt}]}
+  ss: {models: [{file: models.lib, section: ss}]}
+  ff: {models: [{file: models.lib, section: ff}]}
+  nom: {options: {temp: 27}}
+  cold: {options: {temp: -40}}
+  hot: {options: {temp: 125}}
+tests:
+- [ac_op, [tt, ss, ff], nom]
+- [ac_op, [ss, ff], [cold, hot]]

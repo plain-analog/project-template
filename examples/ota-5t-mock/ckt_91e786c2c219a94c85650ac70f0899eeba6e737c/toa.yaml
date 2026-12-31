@@ -1,0 +1,11 @@
+toa: 1
+type: ckt
+title: Five-transistor differential OTA (mock180)
+description: Classic NMOS-input 5T OTA with PMOS current-mirror active load for mock180 (total-width w, single-finger LVS-compatible) with explicit-coordinate RNL 0.4 schematic and semantic annotations.
+tags: [ota, amplifier, transistor, mock180, rnl]
+license: MIT
+dependencies:
+  toa:
+  - ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6
+  file:
+  - {file: models.lib, match: ['Synthetic BSIM3v3.3 and geometry R/C']}

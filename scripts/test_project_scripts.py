@@ -551,6 +551,135 @@ class TestCheckProject(unittest.TestCase):
             self.assertFalse(bad["ok"])
             self.assertTrue(any("execution.layout.backend" in e for e in bad["errors"]))
 
+    def test_rnl_and_symbol_coverage_warnings_skips_and_strict_mode(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-rnlcov-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            _make_minimal_repo(root)
+
+            # 1. ifc missing symbol.rnl
+            ifc_miss = root / "toa-lib" / "ifc_draft-nosym"
+            _write_lf(ifc_miss / "toa.yaml", "toa: 1\ntype: ifc\ntitle: NoSym\n")
+            _write_lf(ifc_miss / "ifc.yaml", "module: nosym\npins:\n- {name: in, kind: analog}\n")
+
+            # 2. ifc WITH symbol.rnl
+            ifc_ok = root / "toa-lib" / "ifc_draft-withsym"
+            _write_lf(ifc_ok / "toa.yaml", "toa: 1\ntype: ifc\ntitle: WithSym\n")
+            _write_lf(ifc_ok / "ifc.yaml", "module: withsym\npins:\n- {name: in, kind: analog}\n")
+            _write_lf(ifc_ok / "symbol.rnl", '@RNL(type="header") { @VERSION("0.4"); @PACKAGE(name="withsym", version="0.1"); }\n')
+
+            # 3. ckt (form: transistor) missing @RNL -> must warn / error in strict
+            ckt_tr_miss = root / "toa-lib" / "ckt_draft-tr-miss"
+            _write_lf(ckt_tr_miss / "toa.yaml", "toa: 1\ntype: ckt\ntitle: TrMiss\n")
+            _write_lf(
+                ckt_tr_miss / "ckt.yaml",
+                "ifc: ifc_draft-withsym\nsubckt: amp\nform: transistor\nfiles:\n  netlist: [amp.sp]\n",
+            )
+            _write_lf(ckt_tr_miss / "amp.sp", "* amp without rnl\n.subckt amp in\n.ends\n")
+
+            # 4. ckt (form: extracted) and ckt (form: va) without @RNL -> MUST be skipped cleanly
+            ckt_ext = root / "toa-lib" / "ckt_draft-pex"
+            _write_lf(ckt_ext / "toa.yaml", "toa: 1\ntype: ckt\ntitle: Extracted\n")
+            _write_lf(
+                ckt_ext / "ckt.yaml",
+                "ifc: ifc_draft-withsym\nsubckt: amp\nform: extracted\nfiles:\n  netlist: [amp_pex.sp]\n",
+            )
+            _write_lf(ckt_ext / "amp_pex.sp", "* parasitic netlist without rnl\n.subckt amp in\n.ends\n")
+
+            ckt_va = root / "toa-lib" / "ckt_draft-va"
+            _write_lf(ckt_va / "toa.yaml", "toa: 1\ntype: ckt\ntitle: BehavioralVA\n")
+            _write_lf(
+                ckt_va / "ckt.yaml",
+                "ifc: ifc_draft-withsym\nsubckt: amp\nform: va\nfiles:\n  netlist: [amp.va]\n",
+            )
+            _write_lf(ckt_va / "amp.va", "module amp(in); endmodule\n")
+
+            # 5. tbn missing @RNL -> must warn / error in strict
+            tbn_miss = root / "toa-lib" / "tbn_draft-tb-miss"
+            _write_lf(tbn_miss / "toa.yaml", "toa: 1\ntype: tbn\ntitle: TbMiss\n")
+            _write_lf(
+                tbn_miss / "tbn.yaml",
+                "ifc: ifc_draft-withsym\nsocket: amp\nfiles:\n  netlist: [tb.sp]\n",
+            )
+            _write_lf(tbn_miss / "tb.sp", "* plain tb without rnl\nX0 in amp\n.end\n")
+
+            # 6. tbn WITH @RNL -> must NOT trigger missing warning AND must NOT be sent to standalone rnl check
+            tbn_ok = root / "toa-lib" / "tbn_draft-tb-ok"
+            _write_lf(tbn_ok / "toa.yaml", "toa: 1\ntype: tbn\ntitle: TbOk\n")
+            _write_lf(
+                tbn_ok / "tbn.yaml",
+                "ifc: ifc_draft-withsym\nsocket: amp\nfiles:\n  netlist: [tb_ok.sp]\n",
+            )
+            _write_lf(
+                tbn_ok / "tb_ok.sp",
+                '* tb with rnl\n* @RNL(type="header") { @VERSION("0.4"); @USE-PACKAGE(name="rnl-std-all", version="0.4"); }\nX0 in amp\n.end\n',
+            )
+
+            rnl_calls = tmp / "rnl_cov_calls.jsonl"
+            mock_rnl = tmp / "mock_rnl_cov.py"
+            _write_lf(
+                mock_rnl,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        f"with open({str(rnl_calls)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps(sys.argv[1:]) + '\\n')",
+                        "print('0 errors, 0 violations, 0 warnings, 0 hints')",
+                    ]
+                )
+                + "\n",
+            )
+            rnl_shim = _make_shim(tmp / "bin", "rnl", mock_rnl)
+
+            # Default mode: warnings only, ok=True; extracted & va skipped; tbn_ok not sent to standalone rnl check
+            res_default = check_project.check_repo(root, "__none__", str(rnl_shim), "__none__")
+            self.assertTrue(res_default["ok"], res_default["errors"])
+            cov = res_default["checks"]["rnl_coverage"]
+            self.assertFalse(cov["ok"])
+            self.assertFalse(cov["strict"])
+            self.assertEqual(cov["ifc_checked"], 2)
+            self.assertEqual(cov["ckt_transistor_checked"], 1)
+            self.assertEqual(cov["ckt_non_transistor_skipped"], 2)
+            self.assertEqual(cov["tbn_checked"], 2)
+            self.assertEqual(len(cov["missing"]), 3)
+            self.assertTrue(any("ifc_draft-nosym" in w and "symbol.rnl" in w for w in res_default["warnings"]))
+            self.assertTrue(any("ckt_draft-tr-miss/amp.sp" in w for w in res_default["warnings"]))
+            self.assertTrue(any("tbn_draft-tb-miss/tb.sp" in w for w in res_default["warnings"]))
+            self.assertFalse(any("ckt_draft-pex" in w or "ckt_draft-va" in w for w in res_default["warnings"]))
+            self.assertFalse(any("tbn_draft-tb-ok" in w for w in res_default["warnings"]))
+            # Verify tbn_draft-tb-ok/tb_ok.sp was NOT sent to standalone rnl check
+            self.assertFalse(rnl_calls.exists(), "tbn netlist must not be sent to standalone rnl check")
+
+            # Strict mode (--strict-rnl): promotes the exact 3 findings to errors (ok=False)
+            res_strict = check_project.check_repo(root, "__none__", str(rnl_shim), "__none__", strict_rnl=True)
+            self.assertFalse(res_strict["ok"])
+            self.assertEqual(res_strict["warnings"], [])
+            self.assertEqual(len(res_strict["errors"]), 3)
+            self.assertTrue(res_strict["checks"]["rnl_coverage"]["strict"])
+
+            # Format 3 dict-style library.rnl.json inside toa-lib with multiple entries checks every entry
+            _write_lf(
+                root / "toa-lib" / "library.rnl.json",
+                json.dumps(
+                    {
+                        "format": 3,
+                        "kind": "library",
+                        "entries": ["ckt_draft-tr-miss/amp.sp", "tbn_draft-tb-ok/tb_ok.sp"],
+                        "files": {
+                            "ckt_draft-tr-miss/amp.sp": {"src": "ckt_draft-tr-miss/amp.sp", "format": "spice"},
+                            "tbn_draft-tb-ok/tb_ok.sp": {"src": "tbn_draft-tb-ok/tb_ok.sp", "format": "spice"},
+                        },
+                    }
+                )
+                + "\n",
+            )
+            res_mf = check_project.check_repo(root, "__none__", str(rnl_shim), "__none__")
+            self.assertTrue(res_mf["ok"], res_mf["errors"])
+            calls = [json.loads(ln) for ln in rnl_calls.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(calls), 2)
+            self.assertIn("ckt_draft-tr-miss/amp.sp", calls[0])
+            self.assertIn("tbn_draft-tb-ok/tb_ok.sp", calls[1])
+
 
 class TestRunFlow(unittest.TestCase):
     def test_external_workspace_source_jsonl_spec51(self) -> None:

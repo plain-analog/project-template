@@ -1,0 +1,20 @@
+ifc: ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6
+socket: ota_5t
+files:
+  netlist: [tb_ac.sp]
+analyze: {entry: analyze.py, python: '>=3.9', results: nutascii}
+metrics:
+- {id: dc_gain_db, unit: dB, better: higher, tolerance: {abs: 0.5}, description: Low-frequency open-loop voltage gain}
+- {id: ugbw_hz, unit: Hz, better: higher, tolerance: {rel: 0.05}, description: Unity-gain bandwidth}
+- {id: phase_margin_deg, unit: deg, better: higher, tolerance: {abs: 1.0}, description: Phase margin at unity-gain frequency}
+- {id: idd_a, unit: A, better: lower, tolerance: {rel: 0.05}, description: Total quiescent supply current}
+- {id: vout_dc_v, unit: V, better: none, tolerance: {abs: 0.02}, description: DC output operating point}
+parameters:
+  vdd: {unit: V, description: Positive power supply voltage, default: 1.8}
+  vcm: {unit: V, description: Input common-mode voltage, default: 0.9}
+  ibias: {unit: A, description: Reference current mirrored into vbias, default: 4.0e-5}
+  cload: {unit: F, description: Output load capacitance, default: 1.0e-12}
+options:
+  temp: {description: Simulation temperature in degrees Celsius, default: 27}
+simulators:
+- {name: ngspice, flags: ['-b']}

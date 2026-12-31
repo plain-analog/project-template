@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1143" height="438" viewBox="-539.08 -200.87 1143.31 438.33" font-family="Noto Sans SC, Noto Sans CJK SC, Source Han Sans SC, sans-serif" style="font-kerning:none;font-variant-ligatures:none;text-spacing-trim:space-all;text-autospace:no-autospace">
+<rect class="backdrop" x="-539.08" y="-200.87" width="1143.31" height="438.33" fill="#ffffff"/>
+<g data-id="#Vdd"><circle cx="-476.00" cy="-56.00" r="15.06" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vdd"><path d="M-504.08,-76.35 L-492.69,-76.35" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vdd"><path d="M-498.38,-82.05 L-498.38,-70.65" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vdd"><path d="M-504.08,-37.28 L-492.69,-37.28" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vdd"><path d="M-476.00,-71.06 L-476.00,-84.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vdd"><path d="M-476.00,-40.94 L-476.00,-28.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vdd_bias"><circle cx="-336.00" cy="-56.00" r="15.06" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vdd_bias"><path d="M-364.08,-76.35 L-352.69,-76.35" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vdd_bias"><path d="M-358.38,-82.05 L-358.38,-70.65" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vdd_bias"><path d="M-364.08,-37.28 L-352.69,-37.28" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vdd_bias"><path d="M-336.00,-71.06 L-336.00,-84.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vdd_bias"><path d="M-336.00,-40.94 L-336.00,-28.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Ibias"><circle cx="-196.00" cy="-56.00" r="15.06" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Ibias"><path d="M-196.00,-65.77 L-196.00,-59.26" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Ibias"><path d="M-196.00,-46.23 L-202.51,-59.26 L-189.49,-59.26 L-196.00,-46.23 Z" fill="#1d1d1f" stroke="none"/></g>
+<g data-id="#Ibias"><path d="M-196.00,-71.06 L-196.00,-84.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Ibias"><path d="M-196.00,-40.94 L-196.00,-28.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Mbias"><path d="M-215.94,46.23 L-196.00,46.23 L-196.00,28.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Mbias"><path d="M-226.52,42.57 L-226.52,69.43 L-222.45,69.43 L-222.45,42.57 L-226.52,42.57 Z" fill="#1d1d1f" stroke="none"/></g>
+<g data-id="#Mbias"><path d="M-219.20,38.50 L-219.20,73.50 L-215.13,73.50 L-215.13,38.50 L-219.20,38.50 Z" fill="#1d1d1f" stroke="none"/></g>
+<g data-id="#Mbias"><path d="M-224.49,56.00 L-238.00,56.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Mbias"><path d="M-217.16,65.77 L-196.00,65.77 L-196.00,84.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Mbias"><path d="M-195.19,65.77 L-208.21,60.07 L-208.21,71.47 L-195.19,65.77 Z" fill="#1d1d1f" stroke="none"/></g>
+<g data-id="#Vcm"><circle cx="-28.00" cy="98.00" r="15.06" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vcm"><path d="M-56.08,77.65 L-44.69,77.65" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vcm"><path d="M-50.38,71.95 L-50.38,83.35" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vcm"><path d="M-56.08,116.72 L-44.69,116.72" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vcm"><path d="M-28.00,82.94 L-28.00,70.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vcm"><path d="M-28.00,113.06 L-28.00,126.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vinp"><circle cx="-28.00" cy="-0.00" r="15.06" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vinp"><path d="M-56.08,-20.35 L-44.69,-20.35" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vinp"><path d="M-50.38,-26.05 L-50.38,-14.65" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vinp"><path d="M-56.08,18.72 L-44.69,18.72" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vinp"><path d="M-28.00,-15.06 L-28.00,-28.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Vinp"><path d="M-28.00,15.06 L-28.00,28.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Lfb"><path d="M322.00,168.00 L310.80,168.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Lfb"><path d="M310.80,168.00 A4.20,4.20 0 0 1 306.60,172.20" fill="none" stroke="#1d1d1f" stroke-width="2.24" stroke-linecap="round"/></g>
+<g data-id="#Lfb"><path d="M306.60,172.20 A4.20,4.20 0 0 1 302.40,168.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Lfb"><path d="M302.40,168.00 A4.20,4.20 0 0 1 294.00,168.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Lfb"><path d="M294.00,168.00 A4.20,4.20 0 0 1 285.60,168.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Lfb"><path d="M285.60,168.00 A4.20,4.20 0 0 1 281.40,172.20" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Lfb"><path d="M281.40,172.20 A4.20,4.20 0 0 1 277.20,168.00" fill="none" stroke="#1d1d1f" stroke-width="2.24" stroke-linecap="round"/></g>
+<g data-id="#Lfb"><path d="M277.20,168.00 L266.00,168.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Cfb"><path d="M88.53,39.27 L88.53,16.73" fill="none" stroke="#1d1d1f" stroke-width="3.36"/></g>
+<g data-id="#Cfb"><path d="M79.47,39.27 L79.47,16.73" fill="none" stroke="#1d1d1f" stroke-width="3.36"/></g>
+<g data-id="#Cfb"><path d="M88.53,28.00 L112.00,28.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Cfb"><path d="M79.47,28.00 L56.00,28.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Cload"><path d="M515.27,51.47 L492.73,51.47" fill="none" stroke="#1d1d1f" stroke-width="3.36"/></g>
+<g data-id="#Cload"><path d="M515.27,60.53 L492.73,60.53" fill="none" stroke="#1d1d1f" stroke-width="3.36"/></g>
+<g data-id="#Cload"><path d="M504.00,51.47 L504.00,28.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Cload"><path d="M504.00,60.53 L504.00,84.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#X0"><path d="M252.00,-56.00 L364.00,-0.00 L252.00,56.00 L252.00,-56.00 Z" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#X0"><path d="M224.00,-28.00 L252.00,-28.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#X0"><path d="M224.00,28.00 L252.00,28.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#X0"><path d="M364.00,-0.00 L392.00,-0.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#X0"><path d="M308.00,-28.00 L308.00,-56.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#X0"><path d="M308.00,28.00 L308.00,56.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#X0"><path d="M280.00,42.00 L280.00,56.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#X0"><path d="M261.10,-28.00 L270.90,-28.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#X0"><path d="M266.00,-32.90 L266.00,-23.10" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#X0"><path d="M261.10,28.00 L270.90,28.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#X0"><g transform="matrix(1.000000000 -0.000000000 -0.000000000 1.000000000 0.000000000 -0.000000000)"><text x="288.89" y="5.19" font-size="11.90" font-weight="bold" textLength="24.23" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">OTA</text></g></g>
+<g data-id="%gnd_vdd"><path d="M-476.00,-0.00 L-476.00,14.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="%gnd_vdd"><path d="M-484.95,14.00 L-467.05,14.00" fill="none" stroke="#1d1d1f" stroke-width="4.07"/></g>
+<g data-id="%gnd_vdd"><path d="M-481.70,22.14 L-470.30,22.14" fill="none" stroke="#1d1d1f" stroke-width="4.07"/></g>
+<g data-id="%gnd_vdd"><path d="M-479.26,29.47 L-472.74,29.47" fill="none" stroke="#1d1d1f" stroke-width="4.07"/></g>
+<g data-id="%gnd_vddb"><path d="M-336.00,-0.00 L-336.00,14.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="%gnd_vddb"><path d="M-344.95,14.00 L-327.05,14.00" fill="none" stroke="#1d1d1f" stroke-width="4.07"/></g>
+<g data-id="%gnd_vddb"><path d="M-341.70,22.14 L-330.30,22.14" fill="none" stroke="#1d1d1f" stroke-width="4.07"/></g>
+<g data-id="%gnd_vddb"><path d="M-339.26,29.47 L-332.74,29.47" fill="none" stroke="#1d1d1f" stroke-width="4.07"/></g>
+<g data-id="%gnd_mbias"><path d="M-196.00,112.00 L-196.00,126.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="%gnd_mbias"><path d="M-204.95,126.00 L-187.05,126.00" fill="none" stroke="#1d1d1f" stroke-width="4.07"/></g>
+<g data-id="%gnd_mbias"><path d="M-201.70,134.14 L-190.30,134.14" fill="none" stroke="#1d1d1f" stroke-width="4.07"/></g>
+<g data-id="%gnd_mbias"><path d="M-199.26,141.47 L-192.74,141.47" fill="none" stroke="#1d1d1f" stroke-width="4.07"/></g>
+<g data-id="%gnd_vcm"><path d="M-28.00,154.00 L-28.00,168.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="%gnd_vcm"><path d="M-36.95,168.00 L-19.05,168.00" fill="none" stroke="#1d1d1f" stroke-width="4.07"/></g>
+<g data-id="%gnd_vcm"><path d="M-33.70,176.14 L-22.30,176.14" fill="none" stroke="#1d1d1f" stroke-width="4.07"/></g>
+<g data-id="%gnd_vcm"><path d="M-31.26,183.47 L-24.74,183.47" fill="none" stroke="#1d1d1f" stroke-width="4.07"/></g>
+<g data-id="%gnd_x0"><path d="M308.00,84.00 L308.00,98.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="%gnd_x0"><path d="M299.05,98.00 L316.95,98.00" fill="none" stroke="#1d1d1f" stroke-width="4.07"/></g>
+<g data-id="%gnd_x0"><path d="M302.30,106.14 L313.70,106.14" fill="none" stroke="#1d1d1f" stroke-width="4.07"/></g>
+<g data-id="%gnd_x0"><path d="M304.74,113.47 L311.26,113.47" fill="none" stroke="#1d1d1f" stroke-width="4.07"/></g>
+<g data-id="%gnd_cload"><path d="M504.00,112.00 L504.00,126.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="%gnd_cload"><path d="M495.05,126.00 L512.95,126.00" fill="none" stroke="#1d1d1f" stroke-width="4.07"/></g>
+<g data-id="%gnd_cload"><path d="M498.30,134.14 L509.70,134.14" fill="none" stroke="#1d1d1f" stroke-width="4.07"/></g>
+<g data-id="%gnd_cload"><path d="M500.74,141.47 L507.26,141.47" fill="none" stroke="#1d1d1f" stroke-width="4.07"/></g>
+<g data-id="%sup_vdd"><path d="M-476.00,-112.00 L-476.00,-137.90" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="%sup_vdd"><path d="M-490.00,-141.23 L-462.00,-141.23 L-462.00,-136.70 L-490.00,-136.70 L-490.00,-141.23 Z" fill="#1d1d1f" stroke="none"/></g>
+<g data-id="%sup_x0"><path d="M308.00,-84.00 L308.00,-109.90" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="%sup_x0"><path d="M294.00,-113.23 L322.00,-113.23 L322.00,-108.70 L294.00,-108.70 L294.00,-113.23 Z" fill="#1d1d1f" stroke="none"/></g>
+<g data-id="%bias_src"><path d="M-154.00,-0.00 L-128.10,-0.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="%bias_src"><path d="M-132.30,-14.00 L-121.80,14.00 L-126.63,14.00 L-137.13,-14.00 L-132.30,-14.00 Z" fill="#1d1d1f" stroke="none"/></g>
+<g data-id="%bias_x0"><path d="M252.00,84.00 L226.10,84.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="%bias_x0"><path d="M230.30,98.00 L219.80,70.00 L224.63,70.00 L235.13,98.00 L230.30,98.00 Z" fill="#1d1d1f" stroke="none"/></g>
+<g data-id="a usage of $JUNCTION"><circle cx="-196.00" cy="-0.00" r="5.29" fill="#1d1d1f" stroke="none"/></g>
+<g data-id="a usage of $JUNCTION"><circle cx="-28.00" cy="28.00" r="5.29" fill="#1d1d1f" stroke="none"/></g>
+<g data-id="a usage of $JUNCTION"><circle cx="140.00" cy="28.00" r="5.29" fill="#1d1d1f" stroke="none"/></g>
+<g data-id="a usage of $JUNCTION"><circle cx="434.00" cy="-0.00" r="5.29" fill="#1d1d1f" stroke="none"/></g>
+<g data-id="#Vdd::name"><g transform="matrix(1.000000000 -0.000000000 -0.000000000 1.000000000 0.000000000 -0.000000000)"><text x="-455.00" y="-59.50" font-size="14.00" font-weight="bold" textLength="26.70" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">Vdd</text></g></g>
+<g data-id="#Vdd::value"><g transform="matrix(1.000000000 -0.000000000 -0.000000000 1.000000000 0.000000000 -0.000000000)"><text x="-455.00" y="-39.20" font-size="14.00" font-weight="bold" textLength="56.25" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">dc {vdd}</text></g></g>
+<g data-id="#Vdd_bias::name"><g transform="matrix(1.000000000 -0.000000000 -0.000000000 1.000000000 0.000000000 -0.000000000)"><text x="-315.00" y="-59.50" font-size="14.00" font-weight="bold" textLength="63.11" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">Vdd_bias</text></g></g>
+<g data-id="#Vdd_bias::value"><g transform="matrix(1.000000000 -0.000000000 -0.000000000 1.000000000 0.000000000 -0.000000000)"><text x="-315.00" y="-39.20" font-size="14.00" font-weight="bold" textLength="56.25" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">dc {vdd}</text></g></g>
+<g data-id="#Ibias::name"><g transform="matrix(1.000000000 -0.000000000 -0.000000000 1.000000000 0.000000000 -0.000000000)"><text x="-175.00" y="-59.50" font-size="14.00" font-weight="bold" textLength="33.10" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">Ibias</text></g></g>
+<g data-id="#Ibias::value"><g transform="matrix(1.000000000 -0.000000000 -0.000000000 1.000000000 0.000000000 -0.000000000)"><text x="-175.00" y="-39.20" font-size="14.00" font-weight="bold" textLength="62.89" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">dc {ibias}</text></g></g>
+<g data-id="#Mbias::name"><g transform="matrix(1.000000000 -0.000000000 -0.000000000 1.000000000 0.000000000 -0.000000000)"><text x="-189.00" y="41.30" font-size="14.00" font-weight="bold" textLength="40.42" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">Mbias</text></g></g>
+<g data-id="#Vcm::name"><g transform="matrix(1.000000000 -0.000000000 -0.000000000 1.000000000 0.000000000 -0.000000000)"><text x="-7.00" y="94.50" font-size="14.00" font-weight="bold" textLength="29.54" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">Vcm</text></g></g>
+<g data-id="#Vcm::value"><g transform="matrix(1.000000000 -0.000000000 -0.000000000 1.000000000 0.000000000 -0.000000000)"><text x="-7.00" y="114.80" font-size="14.00" font-weight="bold" textLength="59.09" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">dc {vcm}</text></g></g>
+<g data-id="#Vinp::name"><g transform="matrix(1.000000000 -0.000000000 -0.000000000 1.000000000 0.000000000 -0.000000000)"><text x="-7.00" y="-3.50" font-size="14.00" font-weight="bold" textLength="30.91" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">Vinp</text></g></g>
+<g data-id="#Vinp::value"><g transform="matrix(1.000000000 -0.000000000 -0.000000000 1.000000000 0.000000000 -0.000000000)"><text x="-7.00" y="16.80" font-size="14.00" font-weight="bold" textLength="58.10" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">dc 0 ac 1</text></g></g>
+<g data-id="#Lfb::name"><g transform="matrix(-0.000000000 -1.000000000 1.000000000 -0.000000000 99.400000000 455.000000000)"><text x="254.88" y="190.01" font-size="14.00" font-weight="bold" textLength="22.32" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">Lfb</text></g></g>
+<g data-id="#Lfb::value"><g transform="matrix(-0.000000000 -1.000000000 1.000000000 -0.000000000 119.700000000 475.300000000)"><text x="272.85" y="190.01" font-size="14.00" font-weight="bold" textLength="24.65" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">1e9</text></g></g>
+<g data-id="#Cfb::name"><g transform="matrix(-0.000000000 -1.000000000 1.000000000 -0.000000000 22.400000000 112.000000000)"><text x="43.79" y="57.01" font-size="14.00" font-weight="bold" textLength="23.41" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">Cfb</text></g></g>
+<g data-id="#Cfb::value"><g transform="matrix(-0.000000000 -1.000000000 1.000000000 -0.000000000 42.700000000 132.300000000)"><text x="62.85" y="57.01" font-size="14.00" font-weight="bold" textLength="24.65" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">1e3</text></g></g>
+<g data-id="#Cload::name"><g transform="matrix(1.000000000 -0.000000000 -0.000000000 1.000000000 0.000000000 -0.000000000)"><text x="520.80" y="52.50" font-size="14.00" font-weight="bold" textLength="39.65" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">Cload</text></g></g>
+<g data-id="#Cload::value"><g transform="matrix(1.000000000 -0.000000000 -0.000000000 1.000000000 0.000000000 -0.000000000)"><text x="520.80" y="72.80" font-size="14.00" font-weight="bold" textLength="48.43" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">{cload}</text></g></g>
+<g data-id="#X0::name"><g transform="matrix(1.000000000 -0.000000000 -0.000000000 1.000000000 0.000000000 -0.000000000)"><text x="322.00" y="-34.83" font-size="14.00" font-weight="bold" textLength="17.04" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">X0</text></g></g>
+<g data-id="%sup_vdd::netname"><g transform="matrix(1.000000000 -0.000000000 0.000000000 1.000000000 0.000000000 -0.000000000)"><text x="-489.05" y="-149.63" font-size="14.00" font-weight="bold" textLength="26.10" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">vdd</text></g></g>
+<g data-id="%sup_x0::netname"><g transform="matrix(1.000000000 -0.000000000 0.000000000 1.000000000 0.000000000 -0.000000000)"><text x="294.95" y="-121.63" font-size="14.00" font-weight="bold" textLength="26.10" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">vdd</text></g></g>
+<g data-id="%bias_src::netname"><g transform="matrix(1.000000000 -0.000000000 0.000000000 1.000000000 0.000000000 -0.000000000)"><text x="-117.60" y="6.10" font-size="14.00" font-weight="bold" textLength="36.54" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">vbias</text></g></g>
+<g data-id="%bias_x0::netname"><g transform="matrix(1.000000000 -0.000000000 0.000000000 1.000000000 0.000000000 -0.000000000)"><text x="179.06" y="90.10" font-size="14.00" font-weight="bold" textLength="36.54" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">vbias</text></g></g>
+<g data-id="a wire"><path d="M-476.00,-84.00 L-476.00,-112.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M-476.00,-28.00 L-476.00,-0.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M-336.00,-28.00 L-336.00,-0.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M-336.00,-84.00 L-336.00,-112.00 L-196.00,-112.00 L-196.00,-84.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M-196.00,-28.00 L-196.00,-0.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M-196.00,-0.00 L-196.00,28.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M-196.00,-0.00 L-252.00,-0.00 L-252.00,56.00 L-238.00,56.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M-196.00,-0.00 L-154.00,-0.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M-196.00,84.00 L-196.00,112.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M-28.00,70.00 L-28.00,28.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M-28.00,28.00 L56.00,28.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M-28.00,126.00 L-28.00,154.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M-28.00,-28.00 L224.00,-28.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M112.00,28.00 L140.00,28.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M140.00,28.00 L224.00,28.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M140.00,28.00 L140.00,168.00 L266.00,168.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M308.00,-56.00 L308.00,-84.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M308.00,56.00 L308.00,84.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M280.00,56.00 L280.00,84.00 L252.00,84.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M392.00,-0.00 L434.00,-0.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M434.00,-0.00 L434.00,168.00 L322.00,168.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M434.00,-0.00 L504.00,-0.00 L504.00,28.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="a wire"><path d="M504.00,84.00 L504.00,112.00" fill="none" stroke="#1d1d1f" stroke-width="2.24"/></g>
+<g data-id="#Mbias::wl"><g transform="matrix(1.000000000 -0.000000000 -0.000000000 1.000000000 0.000000000 -0.000000000)"><text x="-173.60" y="77.00" font-size="14.00" font-weight="bold" textLength="52.58" lengthAdjust="spacingAndGlyphs" fill="#1d1d1f" xml:space="preserve">6u/1.2u</text></g></g>
+</svg>

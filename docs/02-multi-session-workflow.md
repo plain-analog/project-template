@@ -7,8 +7,8 @@ Complex analog IC design spans architectural trade-offs, multi-round sizing, sch
 | Role | Lifecycle | Owns | Why |
 | --- | --- | --- | --- |
 | **Project Coordinator** | Main persistent session | `STATE.yaml`, `PROJECT_BRIEF.md`, gate transitions (`G0`–`G5`), `ifc` freeze signoff, review triage | Single point of architectural coherence and human communication |
-| **Architecture & Modeling Track** | Persistent track | `models/`, `specs/targets.yaml`, block partitioning, `ifc` drafts | Retains system budget trade-offs across block revisions |
-| **Frontend & RNL Track** *(1 per major block)* | Persistent track | `ckt` netlists, RNL 0.4 `@AS` drawings, `tbn`, `tpl`, pre-sim `evd` | Preserves operating-point intuition, sizing history, and corner debug state |
+| **Architecture & Modeling Track** | Persistent track | `models/`, `specs/targets.yaml`, block partitioning, `ifc` drafts (with `symbol.rnl`) | Retains system budget trade-offs across block revisions |
+| **Frontend & RNL Track** *(1 per major block)* | Persistent track | `ckt` netlists, `tbn` testbenches, RNL 0.4 `@AS` drawings, `tpl`, pre-sim `evd` | Preserves operating-point intuition, sizing history, and corner debug state |
 | **Backend, Laylark & Signoff Track** | Persistent track | `lay` Laylark 0.2 generators, intent assertions, DRC/LVS/PEX, post-sim `evd` | Preserves floorplan choices, grid constraints, and parasitic debug context |
 | **Independent Red-Team Audit** | One-shot isolated subagent | Read-only audit report against `docs/04-review-and-reporting.md` | Fresh eyes with zero author bias or sunk-cost attachment |
 | **Reporting & Docs Helper** | One-shot isolated subagent | Evidence-backed spec comparison tables, README/release summaries | Fast bounded deliverable without polluting design-track context |

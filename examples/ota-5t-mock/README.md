@@ -6,14 +6,14 @@ A complete, cryptographically sealed **TOA 0.3** reference library demonstrating
 
 | Object Name | Type | Purpose |
 | --- | --- | --- |
-| `ifc_22f0a7346c98a04d61d5ed327883fd80014654a7` | `ifc` | Frozen module contract (`ota-5t`) with ports `inp`, `inn`, `out`, `vbias`, `vdd`, `vss` |
-| `ckt_18cda3144850e9bbc542b6b522ff85e781fef884` | `ckt` | Transistor-level SPICE netlist (`nch` / `pch`, total-width `w`, single-finger LVS-compatible) with solved RNL 0.4 schematic (`0` errors / violations / warnings) |
-| `tbn_613d9beba0ffde63578d68bfd7a6a91e418f22cd` | `tbn` | AC open-loop + DC OP testbench (`ngspice` `nutascii`, matched `ibias = 40 uA` replica bias) + dialect-tolerant `ngspice`/`Spectre` Python stdlib analyzer |
-| `tpl_04f02313aa0b00dc8753c173a07457856e72bc74` | `tpl` | Test plan covering `tt`/`ss`/`ff` at `27 C` plus `ss`/`ff` at `-40 C` and `125 C` (`models.lib`) |
-| `lay_95064a79cb7e819ead17264e5c73a2f6c1836f79` | `lay` | Symmetric two-row Laylark 0.2 layout generator bound via external `@pdk` placeholder slot (`Tech`), `49` full assertions |
-| `evd_e58b65e00008f4fef883a2c93b86ba2756bbadf2` | `evd` | Sealed `ngspice 47` evidence (`ac_op/tt/nom`) + Laylark/DRC/LVS physical signoff summary |
-| `evd_8d1d8ec87751b0db4124b0be773149586cdc5c86` | `evd` | Sealed `ngspice 47` evidence (`ac_op/ss/nom`) |
-| `evd_7acedfcead8f2281d7e988f91581388fe5826399` | `evd` | Sealed `ngspice 47` evidence (`ac_op/ff/nom`) |
+| `ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6` | `ifc` | Frozen module contract (`ota-5t`) with 6 ports (`inp`, `inn`, `out`, `vbias`, `vdd`, `vss`) and port-matched `symbol.rnl` |
+| `ckt_91e786c2c219a94c85650ac70f0899eeba6e737c` | `ckt` | Transistor-level SPICE netlist (`nch` / `pch`, total-width `w`, single-finger LVS-compatible) with explicit-coordinate RNL 0.4 schematic + `@AS` semantics (`0` errors / violations / warnings / hints) |
+| `tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4` | `tbn` | AC open-loop + DC OP testbench (`ngspice` `nutascii`, matched `ibias = 40 uA` replica bias) with explicit-coordinate RNL 0.4 schematic instantiating `ifc/symbol.rnl` + dialect-tolerant `ngspice`/`Spectre` Python stdlib analyzer |
+| `tpl_1952bb5aed6aa41bb082e4be64954ba383cfc968` | `tpl` | Test plan covering `tt`/`ss`/`ff` at `27 C` plus `ss`/`ff` at `-40 C` and `125 C` (`models.lib`) |
+| `lay_316273e9a072472de98c9cac53d4be1d4c72a60c` | `lay` | Symmetric two-row Laylark 0.2 layout generator bound via external `@pdk` placeholder slot (`Tech` -> `Devices` -> `BaseTech`), `49` full assertions |
+| `evd_4f9fb3ef63d728e06cd92fb5c7acf85f7c6d6b5c` | `evd` | Sealed `ngspice 47` evidence (`ac_op/tt/nom`) + Laylark/DRC/LVS physical signoff summary |
+| `evd_910d15148d32975bbeed90b7673fc0638b588f33` | `evd` | Sealed `ngspice 47` evidence (`ac_op/ss/nom`) |
+| `evd_c860acd475bdc92701d2b31450651d2e911c6ffe` | `evd` | Sealed `ngspice 47` evidence (`ac_op/ff/nom`) |
 
 ## Verified Results (`ngspice 47` + `laylark 0.2` + `pa-verify`)
 
@@ -21,53 +21,58 @@ A complete, cryptographically sealed **TOA 0.3** reference library demonstrating
 
 | Corner | Temp | DC Gain (`>= 30 dB`) | UGBW (`>= 20 MHz`) | Phase Margin (`>= 60 deg`) | `Idd` (`<= 100 uA`) | `Vout_dc` (`0.4..1.4 V`) | Sealed Evidence |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `tt` | `27 C` | **43.70 dB** | **48.07 MHz** | **82.40 deg** | **38.83 uA** | **0.9014 V** | `evd_e58b65e00008f4fef883a2c93b86ba2756bbadf2` |
-| `ss` | `27 C` | **43.73 dB** | **42.82 MHz** | **81.87 deg** | **37.16 uA** | **0.9010 V** | `evd_8d1d8ec87751b0db4124b0be773149586cdc5c86` |
-| `ff` | `27 C` | **43.58 dB** | **52.04 MHz** | **82.71 deg** | **39.39 uA** | **0.9019 V** | `evd_7acedfcead8f2281d7e988f91581388fe5826399` |
-| `ss/cold` | `-40 C` | **43.70 dB** | **52.13 MHz** | **82.41 deg** | **38.32 uA** | **0.9012 V** | PVT check (`tpl_04f023...`) |
-| `ss/hot` | `125 C` | **43.66 dB** | **32.42 MHz** | **81.29 deg** | **33.65 uA** | **0.9007 V** | PVT check (`tpl_04f023...`) |
-| `ff/cold` | `-40 C` | **43.54 dB** | **62.09 MHz** | **82.96 deg** | **39.47 uA** | **0.9021 V** | PVT check (`tpl_04f023...`) |
-| `ff/hot` | `125 C` | **43.36 dB** | **41.55 MHz** | **82.51 deg** | **39.08 uA** | **0.9017 V** | PVT check (`tpl_04f023...`) |
+| `tt` | `27 C` | **43.70 dB** | **48.07 MHz** | **82.40 deg** | **38.83 uA** | **0.9014 V** | `evd_4f9fb3ef63d728e06cd92fb5c7acf85f7c6d6b5c` |
+| `ss` | `27 C` | **43.73 dB** | **42.82 MHz** | **81.87 deg** | **37.16 uA** | **0.9010 V** | `evd_910d15148d32975bbeed90b7673fc0638b588f33` |
+| `ff` | `27 C` | **43.58 dB** | **52.04 MHz** | **82.71 deg** | **39.39 uA** | **0.9019 V** | `evd_c860acd475bdc92701d2b31450651d2e911c6ffe` |
+| `ss/cold` | `-40 C` | **43.70 dB** | **52.13 MHz** | **82.41 deg** | **38.32 uA** | **0.9012 V** | PVT check (`tpl_1952bb...`) |
+| `ss/hot` | `125 C` | **43.66 dB** | **32.42 MHz** | **81.29 deg** | **33.65 uA** | **0.9007 V** | PVT check (`tpl_1952bb...`) |
+| `ff/cold` | `-40 C` | **43.54 dB** | **62.09 MHz** | **82.96 deg** | **39.47 uA** | **0.9021 V** | PVT check (`tpl_1952bb...`) |
+| `ff/hot` | `125 C` | **43.36 dB** | **41.55 MHz** | **82.51 deg** | **39.08 uA** | **0.9017 V** | PVT check (`tpl_1952bb...`) |
 
 ### Physical & Schematic Verification
 
-- **RNL 0.4 (`rnl check`)**: `0` errors, `0` violations, `0` warnings (`1` expected rail unroute hint).
+- **RNL 0.4 (`library.rnl.json` Format 3 manifest)**: `0` errors, `0` violations, `0` warnings, `0` hints across both `ota_5t.sp` (`ckt`) and `tb_ac.sp` (`tbn` instantiating `ifc/symbol.rnl` with hierarchical drill-down).
 - **Laylark 0.2 (`--check-level full --fail-on violation,unchecked` + offline `laylark assert`, `@pdk` root `maturity: "placeholder"`)**: **`49` satisfied, `0` violation, `0` unchecked, `0` waived, `0` skipped subcell assertions** (covering `param_match`, `count`, `symmetric`, `connected`, `isolated`, `width`, `space`, plus subcell `diffusion_contacts` and `cuts`).
 - **Headless DRC (`pa-verify`)**: **`48` rules checked, `0` violations**.
-- **Headless LVS (`pa-verify`)**: **`MATCH`** (`6` ports `inn, inp, out, vbias, vdd, vss`, `5` devices `3 nch + 2 pch` matched against TOA-assembled `ckt`).
+- **Headless LVS (`pa-verify`, `--signoff`)**: **`MATCH`** (`6` ports `inn, inp, out, vbias, vdd, vss`, `5` devices `3 nch + 2 pch` matched against TOA-assembled `ckt`).
 
 ### Showcase Visuals
 
-- [showcase/ota_5t_rnl.svg](showcase/ota_5t_rnl.svg) — RNL 0.4 solved schematic vector render
+- [showcase/ota_5t_rnl.svg](showcase/ota_5t_rnl.svg) — RNL 0.4 explicit-coordinate 5T-OTA schematic vector render
+- [showcase/ota_5t_tb_rnl.svg](showcase/ota_5t_tb_rnl.svg) — RNL 0.4 explicit-coordinate AC/OP testbench schematic instantiating `ifc/symbol.rnl`
 - [showcase/ota_5t_laylark.png](showcase/ota_5t_laylark.png) — Laylark 0.2 annotated translucent light-theme layout render
 - [showcase/summary.json](showcase/summary.json) — Machine-readable summary of all sealed hashes, metrics, and verification verdicts
+- [library.rnl.json](library.rnl.json) — Format 3 RNL library manifest linking `ifc/symbol.rnl`, `ckt`, and `tbn` for hierarchical viewing
 
 ## Reproducing End-to-End
 
 With `plain-analog/tools` + `mock180` installed at `$PLAIN_ANALOG_HOME`:
 
 ```sh
-# 1. Verify all sealed TOA objects and RNL schematic
-toa --offline --no-workspace verify --types --json examples/ota-5t-mock
-rnl check examples/ota-5t-mock/ckt_18cda3144850e9bbc542b6b522ff85e781fef884/ota_5t.sp
+# 1. Verify all sealed TOA objects and Format 3 RNL library (ckt + tbn + ifc/symbol.rnl)
+toa --offline --no-workspace verify --types --mount pdk="$PLAIN_ANALOG_HOME/pdks/mock180/backend/laylark/tech" --json examples/ota-5t-mock
+rnl check --manifest examples/ota-5t-mock/library.rnl.json --entry ckt_91e786c2c219a94c85650ac70f0899eeba6e737c/ota_5t.sp --offline
+rnl check --manifest examples/ota-5t-mock/library.rnl.json --entry tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4/tb_ac.sp --offline
+python scripts/check_project.py --prefix "$PLAIN_ANALOG_HOME" --strict-rnl
 
 # 2. Reproduce nominal ngspice 47 simulation
 python scripts/run_flow.py sim \
   --lib examples/ota-5t-mock \
-  --tpl tpl_04f02313aa0b00dc8753c173a07457856e72bc74 \
+  --tpl tpl_1952bb5aed6aa41bb082e4be64954ba383cfc968 \
   --test ac_op/tt/nom --allow-analyze --run-id ota5t-tt
 
 # 3. Reproduce Laylark 0.2 full build, offline assert, and layout render
 python scripts/run_flow.py layout \
   --lib examples/ota-5t-mock \
-  --lay lay_95064a79cb7e819ead17264e5c73a2f6c1836f79 \
-  --ckt ckt_18cda3144850e9bbc542b6b522ff85e781fef884 \
+  --lay lay_316273e9a072472de98c9cac53d4be1d4c72a60c \
+  --ckt ckt_91e786c2c219a94c85650ac70f0899eeba6e737c \
   --render --run-id ota5t-lay
 
-# 4. Reproduce headless DRC & LVS via pa-verify
-python scripts/run_flow.py verify --kind both \
+# 4. Reproduce headless DRC & LVS via pa-verify (--signoff provenance checked)
+python scripts/run_flow.py verify --signoff --kind both \
   --gds runs/ota5t-lay/out/layout.gds \
   --lib examples/ota-5t-mock \
-  --ckt ckt_18cda3144850e9bbc542b6b522ff85e781fef884 \
+  --lay lay_316273e9a072472de98c9cac53d4be1d4c72a60c \
+  --ckt ckt_91e786c2c219a94c85650ac70f0899eeba6e737c \
   --top ota_5t --subckt ota_5t --run-id ota5t-ver
 ```

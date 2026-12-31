@@ -1,0 +1,9 @@
+toa: 1
+type: tbn
+title: Five-transistor OTA open-loop AC and DC operating-point testbench (mock180)
+description: Measures DC open-loop gain, unity-gain bandwidth, phase margin, quiescent supply current, and DC output level in ngspice on mock180, with explicit-coordinate RNL 0.4 schematic.
+tags: [ota, ac, op, ngspice, mock180, rnl]
+license: MIT
+dependencies:
+  toa:
+  - ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6

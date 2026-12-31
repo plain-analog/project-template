@@ -484,6 +484,7 @@ def check_repo(
     *,
     pdk_override: str | None = None,
     all_sealed_rnl: bool = False,
+    strict_rnl: bool = False,
 ) -> dict[str, Any]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -796,6 +797,112 @@ def check_repo(
         "objects_checked": len(toa_objects),
     }
 
+    # 9b. RNL & symbol.rnl coverage check across ifc, ckt (form: transistor), and tbn objects
+    rnl_coverage_issues: list[str] = []
+    ifc_checked = 0
+    ckt_transistor_checked = 0
+    ckt_non_transistor_skipped = 0
+    tbn_checked = 0
+    netlist_exts = {".sp", ".scs", ".cir", ".spi"}
+
+    for obj in toa_objects:
+        rel_obj = obj.relative_to(root).as_posix()
+        obj_prefix = obj.name.split("_", 1)[0]
+        if obj_prefix == "ifc":
+            ifc_checked += 1
+            sym_name = "symbol.rnl"
+            ifc_yaml = obj / "ifc.yaml"
+            if ifc_yaml.is_file():
+                try:
+                    ifc_data = parse_simple_yaml(ifc_yaml.read_text(encoding="utf-8"))
+                    if isinstance(ifc_data.get("symbol"), str) and ifc_data["symbol"].strip():
+                        sym_name = ifc_data["symbol"].strip()
+                except Exception:
+                    pass
+            if not (obj / sym_name).is_file():
+                rnl_coverage_issues.append(f"Missing {sym_name} in ifc object: {rel_obj}")
+        elif obj_prefix == "ckt":
+            ckt_yaml = obj / "ckt.yaml"
+            ckt_form = ""
+            declared_netlists: list[str] = []
+            if ckt_yaml.is_file():
+                try:
+                    ckt_data = parse_simple_yaml(ckt_yaml.read_text(encoding="utf-8"))
+                    ckt_form = str(ckt_data.get("form") or "").strip().lower()
+                    raw_nl = (ckt_data.get("files") or {}).get("netlist")
+                    if isinstance(raw_nl, list):
+                        declared_netlists = [str(x).strip() for x in raw_nl if str(x).strip()]
+                except Exception:
+                    pass
+            if ckt_form != "transistor":
+                ckt_non_transistor_skipped += 1
+                continue
+            ckt_transistor_checked += 1
+            nl_paths = [
+                obj / rel_nl
+                for rel_nl in declared_netlists
+                if Path(rel_nl).suffix.lower() in netlist_exts
+            ]
+            if not nl_paths and not declared_netlists:
+                nl_paths = sorted(p for ext in ("*.sp", "*.scs", "*.cir") for p in obj.rglob(ext))
+            for nlp in nl_paths:
+                if not nlp.is_file():
+                    continue
+                try:
+                    txt = nlp.read_text(encoding="utf-8")
+                except UnicodeDecodeError:
+                    continue
+                if "@RNL" not in txt:
+                    rnl_coverage_issues.append(
+                        f"Missing @RNL schematic records in ckt (form: transistor) netlist: "
+                        f"{nlp.relative_to(root).as_posix()}"
+                    )
+        elif obj_prefix == "tbn":
+            tbn_checked += 1
+            tbn_yaml = obj / "tbn.yaml"
+            declared_netlists = []
+            if tbn_yaml.is_file():
+                try:
+                    tbn_data = parse_simple_yaml(tbn_yaml.read_text(encoding="utf-8"))
+                    raw_nl = (tbn_data.get("files") or {}).get("netlist")
+                    if isinstance(raw_nl, list):
+                        declared_netlists = [str(x).strip() for x in raw_nl if str(x).strip()]
+                except Exception:
+                    pass
+            nl_paths = [
+                obj / rel_nl
+                for rel_nl in declared_netlists
+                if Path(rel_nl).suffix.lower() in netlist_exts
+            ]
+            if not nl_paths and not declared_netlists:
+                nl_paths = sorted(p for ext in ("*.sp", "*.scs", "*.cir") for p in obj.rglob(ext))
+            for nlp in nl_paths:
+                if not nlp.is_file():
+                    continue
+                try:
+                    txt = nlp.read_text(encoding="utf-8")
+                except UnicodeDecodeError:
+                    continue
+                if "@RNL" not in txt:
+                    rnl_coverage_issues.append(
+                        f"Missing @RNL schematic records in tbn netlist: {nlp.relative_to(root).as_posix()}"
+                    )
+
+    if rnl_coverage_issues:
+        if strict_rnl:
+            errors.extend(rnl_coverage_issues)
+        else:
+            warnings.extend(rnl_coverage_issues)
+    checks["rnl_coverage"] = {
+        "ok": not rnl_coverage_issues,
+        "strict": strict_rnl,
+        "ifc_checked": ifc_checked,
+        "ckt_transistor_checked": ckt_transistor_checked,
+        "ckt_non_transistor_skipped": ckt_non_transistor_skipped,
+        "tbn_checked": tbn_checked,
+        "missing": rnl_coverage_issues,
+    }
+
     effective_prefix = resolve_prefix(proj, prefix)
     pdk_dir = resolve_pdk_dir(root, proj, pdk_override, effective_prefix)
     pdk_pack_kind = resolve_pdk_pack_kind(pdk_dir)
@@ -891,8 +998,16 @@ def check_repo(
 
     # 11. Optional live `rnl check` (Format 3 hierarchical library.rnl.json + standalone files)
     resolved_rnl = find_tool("rnl", rnl_bin, effective_prefix)
-    rnl_manifest = root / "library.rnl.json"
+    rnl_manifests: list[Path] = []
+    seen_manifests: set[Path] = set()
+    for cand_m in [root / "library.rnl.json", *(b / "library.rnl.json" for b in scan_bases)]:
+        if cand_m.is_file():
+            rm = cand_m.resolve()
+            if rm not in seen_manifests:
+                seen_manifests.add(rm)
+                rnl_manifests.append(rm)
     manifest_files: set[Path] = set()
+    manifest_cover_counts: dict[Path, int] = {}
     rnl_results: list[dict[str, Any]] = []
 
     def _rnl_has_issues(proc: subprocess.CompletedProcess[str]) -> tuple[bool, str]:
@@ -923,30 +1038,52 @@ def check_repo(
             return True
         return False
 
-    if rnl_manifest.is_file():
+    for mf_path in rnl_manifests:
+        m_count = 0
         try:
-            mdata = json.loads(rnl_manifest.read_text(encoding="utf-8"))
-            for item in mdata.get("files") or []:
-                rel_p = item.get("path") if isinstance(item, dict) else (item if isinstance(item, str) else None)
-                if rel_p:
-                    manifest_files.add((root / rel_p).resolve())
+            mdata = json.loads(mf_path.read_text(encoding="utf-8"))
+            files_obj = mdata.get("files")
+            if isinstance(files_obj, dict):
+                for key, item in files_obj.items():
+                    rel_p = (
+                        (item.get("src") or item.get("path"))
+                        if isinstance(item, dict)
+                        else (item if isinstance(item, str) else None)
+                    ) or (key if isinstance(key, str) else None)
+                    if rel_p:
+                        manifest_files.add((mf_path.parent / rel_p).resolve())
+                        m_count += 1
+            elif isinstance(files_obj, list):
+                for item in files_obj:
+                    rel_p = (
+                        (item.get("src") or item.get("path"))
+                        if isinstance(item, dict)
+                        else (item if isinstance(item, str) else None)
+                    )
+                    if rel_p:
+                        manifest_files.add((mf_path.parent / rel_p).resolve())
+                        m_count += 1
         except Exception:
             pass
+        manifest_cover_counts[mf_path] = m_count
 
     rnl_files: list[Path] = []
     historical_sealed_skipped = 0
     cross_object_skipped = 0
+    has_root_manifest = (root / "library.rnl.json").is_file()
     for base in scan_bases:
         if not base.is_dir():
             continue
+        base_has_manifest = has_root_manifest or (base / "library.rnl.json").is_file()
         for ext in ("*.sp", "*.scs", "*.cir"):
             for sp in sorted(base.rglob(ext)):
                 if sp.resolve() in manifest_files:
                     continue
+                rel_parts = sp.relative_to(base).parts
                 if (
-                    rnl_manifest.is_file()
+                    base_has_manifest
                     and not all_sealed_rnl
-                    and any(SEALED_OBJ_RE.match(part) for part in sp.relative_to(base).parts)
+                    and any(SEALED_OBJ_RE.match(part) for part in rel_parts)
                 ):
                     historical_sealed_skipped += 1
                     continue
@@ -956,6 +1093,11 @@ def check_repo(
                     continue
                 if "@RNL" not in content:
                     continue
+                # Testbench netlists instantiate DUT ifc/ckt symbols across TOA objects;
+                # validate them via Format 3 library.rnl.json (toa export rnl), not standalone rnl check.
+                if any(part.startswith("tbn_") and TOA_OBJ_RE.match(part) for part in rel_parts):
+                    cross_object_skipped += 1
+                    continue
                 # Files importing cross-object hierarchical packages (beyond rnl-std-* / active PDK)
                 # must be checked via Format 3 library.rnl.json or `toa ckt check`, not standalone.
                 pkgs = re.findall(r'@USE-PACKAGE\s*\(\s*name\s*=\s*"([^"]+)"', content)
@@ -964,22 +1106,53 @@ def check_repo(
                     continue
                 rnl_files.append(sp)
 
-    if resolved_rnl and (rnl_manifest.is_file() or rnl_files):
-        if rnl_manifest.is_file():
-            m_cmd = [resolved_rnl, "check", "--manifest", str(rnl_manifest), "--offline"]
-            proc = subprocess.run(m_cmd, capture_output=True, text=True, check=False)
-            has_bad, combined = _rnl_has_issues(proc)
-            rnl_results.append(
-                {
-                    "file": "library.rnl.json",
-                    "mode": "manifest",
-                    "manifest_files": len(manifest_files),
-                    "ok": not has_bad,
-                    "returncode": proc.returncode,
-                }
-            )
-            if has_bad:
-                errors.append(f"rnl check --manifest library.rnl.json reported issues:\n{combined}")
+    if resolved_rnl and (rnl_manifests or rnl_files):
+        for mf_path in rnl_manifests:
+            rel_mf = mf_path.relative_to(root).as_posix()
+            mf_entries: list[str] = []
+            try:
+                mdata_chk = json.loads(mf_path.read_text(encoding="utf-8"))
+                raw_ent = mdata_chk.get("entries")
+                if isinstance(raw_ent, list):
+                    mf_entries = [str(e).strip() for e in raw_ent if isinstance(e, str) and str(e).strip()]
+            except Exception:
+                pass
+            if len(mf_entries) > 1:
+                all_entries_ok = True
+                last_rc = 0
+                for ent in mf_entries:
+                    m_cmd = [resolved_rnl, "check", "--manifest", str(mf_path), "--entry", ent, "--offline"]
+                    proc = subprocess.run(m_cmd, capture_output=True, text=True, check=False)
+                    has_bad, combined = _rnl_has_issues(proc)
+                    if has_bad:
+                        all_entries_ok = False
+                        last_rc = proc.returncode or 1
+                        errors.append(f"rnl check --manifest {rel_mf} --entry {ent} reported issues:\n{combined}")
+                rnl_results.append(
+                    {
+                        "file": rel_mf,
+                        "mode": "manifest",
+                        "manifest_files": manifest_cover_counts.get(mf_path, 0),
+                        "entries_checked": mf_entries,
+                        "ok": all_entries_ok,
+                        "returncode": 0 if all_entries_ok else last_rc,
+                    }
+                )
+            else:
+                m_cmd = [resolved_rnl, "check", "--manifest", str(mf_path), "--offline"]
+                proc = subprocess.run(m_cmd, capture_output=True, text=True, check=False)
+                has_bad, combined = _rnl_has_issues(proc)
+                rnl_results.append(
+                    {
+                        "file": rel_mf,
+                        "mode": "manifest",
+                        "manifest_files": manifest_cover_counts.get(mf_path, 0),
+                        "ok": not has_bad,
+                        "returncode": proc.returncode,
+                    }
+                )
+                if has_bad:
+                    errors.append(f"rnl check --manifest {rel_mf} reported issues:\n{combined}")
         for sp in rnl_files:
             rnl_cmd = [resolved_rnl, "check", str(sp)]
             if rnl_symbols_dir:
@@ -997,7 +1170,7 @@ def check_repo(
             "cross_object_skipped": cross_object_skipped,
             "files": rnl_results,
         }
-    elif rnl_manifest.is_file() or rnl_files:
+    elif rnl_manifests or rnl_files:
         unchecked.append({"what": "rnl check", "why": "rnl binary not found on PATH or PLAIN_ANALOG_HOME"})
 
     # 12. Optional live `laylark check` on standalone .lyk files (external-slot files noted in unchecked)
@@ -1073,6 +1246,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Also run standalone rnl check on historical sealed TOA objects outside library.rnl.json.",
     )
+    parser.add_argument(
+        "--strict-rnl",
+        action="store_true",
+        help="Promote missing ifc/symbol.rnl and missing @RNL in ckt (form: transistor) / tbn netlists from warnings to errors.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
     args = parser.parse_args(argv)
 
@@ -1084,6 +1262,7 @@ def main(argv: list[str] | None = None) -> int:
         args.prefix,
         pdk_override=args.pdk_path,
         all_sealed_rnl=args.all_sealed_rnl,
+        strict_rnl=args.strict_rnl,
     )
 
     if args.json:

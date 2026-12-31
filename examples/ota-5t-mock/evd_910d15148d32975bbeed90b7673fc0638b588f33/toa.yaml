@@ -1,0 +1,15 @@
+toa: 1
+type: evd
+title: Five-transistor OTA evidence (mock180, ac_op/ss/nom)
+description: Verified ngspice 47 open-loop AC and DC operating-point evidence at ss corner (27 C) on mock180.
+tags: [ota, evidence, ngspice, mock180, ss]
+license: MIT
+dependencies:
+  toa:
+  - ckt_91e786c2c219a94c85650ac70f0899eeba6e737c
+  - tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4
+  file:
+  - {file: models.lib, match: ['Synthetic BSIM3v3.3 and geometry R/C']}
+references:
+  toa:
+  - tpl_1952bb5aed6aa41bb082e4be64954ba383cfc968

@@ -1,0 +1,3 @@
+{"toa": "source/2"}
+{"object": "tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4", "label": "ota-5t/ota-5t.g1", "dependencies": ["ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6"], "license": "MIT"}
+{"object": "ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6", "license": "MIT", "sources": [{"local": "examples/ota-5t-mock/ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6"}]}

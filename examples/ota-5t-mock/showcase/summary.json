@@ -4,7 +4,7 @@
   "title": "Five-Transistor Differential OTA (mock180 1P4M)",
   "pdk": {
     "id": "mock180",
-    "version": "0.1.0",
+    "version": "0.2.2",
     "maturity": "placeholder",
     "stack": "1P4M",
     "dbu_nm": 1,
@@ -12,48 +12,51 @@
     "nominal_vdd_v": 1.8
   },
   "toolchain": {
-    "toa": "0.3.1",
+    "toa": "0.3.3",
     "rnl": "0.7.0",
     "laylark": "0.2",
     "ngspice": "47",
-    "pa_verify": "0.1.0"
+    "pa_verify": "0.2.0"
   },
   "sealed_objects": {
-    "ifc": "ifc_22f0a7346c98a04d61d5ed327883fd80014654a7",
-    "ckt": "ckt_18cda3144850e9bbc542b6b522ff85e781fef884",
-    "tbn": "tbn_613d9beba0ffde63578d68bfd7a6a91e418f22cd",
-    "tpl": "tpl_04f02313aa0b00dc8753c173a07457856e72bc74",
-    "lay": "lay_95064a79cb7e819ead17264e5c73a2f6c1836f79",
+    "ifc": "ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6",
+    "ckt": "ckt_91e786c2c219a94c85650ac70f0899eeba6e737c",
+    "tbn": "tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4",
+    "tpl": "tpl_1952bb5aed6aa41bb082e4be64954ba383cfc968",
+    "lay": "lay_316273e9a072472de98c9cac53d4be1d4c72a60c",
     "evd": {
-      "tt": "evd_e58b65e00008f4fef883a2c93b86ba2756bbadf2",
-      "ss": "evd_8d1d8ec87751b0db4124b0be773149586cdc5c86",
-      "ff": "evd_7acedfcead8f2281d7e988f91581388fe5826399"
+      "tt": "evd_4f9fb3ef63d728e06cd92fb5c7acf85f7c6d6b5c",
+      "ss": "evd_910d15148d32975bbeed90b7673fc0638b588f33",
+      "ff": "evd_c860acd475bdc92701d2b31450651d2e911c6ffe"
     }
   },
   "conditions": {
     "vdd_v": 1.8,
     "vcm_v": 0.9,
-    "ibias_a": 4.0e-5,
-    "cload_f": 1.0e-12
+    "ibias_a": 4e-05,
+    "cload_f": 1e-12
   },
   "targets": {
     "dc_gain_db_min": 30.0,
-    "ugbw_hz_min": 2.0e7,
+    "ugbw_hz_min": 20000000.0,
     "phase_margin_deg_min": 60.0,
-    "idd_a_max": 1.0e-4,
-    "vout_dc_v_range": [0.4, 1.4]
+    "idd_a_max": 0.0001,
+    "vout_dc_v_range": [
+      0.4,
+      1.4
+    ]
   },
   "simulation_corners": {
     "tt": {
       "test": "ac_op/tt/nom",
       "corner": "tt",
       "temp_c": 27,
-      "evd": "evd_e58b65e00008f4fef883a2c93b86ba2756bbadf2",
+      "evd": "evd_4f9fb3ef63d728e06cd92fb5c7acf85f7c6d6b5c",
       "dc_gain_db": 43.7006,
       "ugbw_hz": 48073689.81,
       "ugbw_mhz": 48.07,
       "phase_margin_deg": 82.397,
-      "idd_a": 3.883012e-5,
+      "idd_a": 3.883012e-05,
       "idd_ua": 38.83,
       "vout_dc_v": 0.901443,
       "pass": true
@@ -62,12 +65,12 @@
       "test": "ac_op/ss/nom",
       "corner": "ss",
       "temp_c": 27,
-      "evd": "evd_8d1d8ec87751b0db4124b0be773149586cdc5c86",
+      "evd": "evd_910d15148d32975bbeed90b7673fc0638b588f33",
       "dc_gain_db": 43.7334,
       "ugbw_hz": 42815699.54,
       "ugbw_mhz": 42.82,
       "phase_margin_deg": 81.872,
-      "idd_a": 3.715965e-5,
+      "idd_a": 3.715965e-05,
       "idd_ua": 37.16,
       "vout_dc_v": 0.900963,
       "pass": true
@@ -76,12 +79,12 @@
       "test": "ac_op/ff/nom",
       "corner": "ff",
       "temp_c": 27,
-      "evd": "evd_7acedfcead8f2281d7e988f91581388fe5826399",
+      "evd": "evd_c860acd475bdc92701d2b31450651d2e911c6ffe",
       "dc_gain_db": 43.5766,
       "ugbw_hz": 52035272.23,
       "ugbw_mhz": 52.04,
       "phase_margin_deg": 82.705,
-      "idd_a": 3.938865e-5,
+      "idd_a": 3.938865e-05,
       "idd_ua": 39.39,
       "vout_dc_v": 0.90191,
       "pass": true
@@ -139,10 +142,16 @@
   },
   "verification": {
     "rnl": {
+      "manifest": "library.rnl.json",
+      "entries": [
+        "ckt_91e786c2c219a94c85650ac70f0899eeba6e737c/ota_5t.sp",
+        "tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4/tb_ac.sp"
+      ],
+      "ifc_symbol": "ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6/symbol.rnl",
       "errors": 0,
       "violations": 0,
       "warnings": 0,
-      "hints": 1
+      "hints": 0
     },
     "laylark": {
       "check_level": "full",
@@ -163,13 +172,13 @@
       ]
     },
     "drc": {
-      "engine": "pa-verify 0.1.0 (klayout-db 0.30.14)",
+      "engine": "pa-verify 0.2.0 (klayout-db 0.30.14)",
       "ok": true,
       "rules_checked": 48,
       "total_violations": 0
     },
     "lvs": {
-      "engine": "pa-verify 0.1.0 (klayout-db 0.30.14)",
+      "engine": "pa-verify 0.2.0 (klayout-db 0.30.14)",
       "ok": true,
       "verdict": "MATCH",
       "top_cell": "ota_5t",
@@ -184,6 +193,7 @@
   },
   "showcase_assets": {
     "rnl_svg": "ota_5t_rnl.svg",
+    "tb_rnl_svg": "ota_5t_tb_rnl.svg",
     "laylark_png": "ota_5t_laylark.png",
     "summary_json": "summary.json"
   }

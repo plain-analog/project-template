@@ -1,0 +1,12 @@
+toa: 1
+type: tpl
+title: Five-transistor OTA corner test plan (mock180)
+description: Open-loop AC and DC operating-point verification across tt, ss, and ff corners on mock180.
+tags: [ota, corners, mock180]
+license: MIT
+dependencies:
+  toa:
+  - tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4
+  - ckt_91e786c2c219a94c85650ac70f0899eeba6e737c
+  file:
+  - {file: models.lib, match: ['Synthetic BSIM3v3.3 and geometry R/C']}

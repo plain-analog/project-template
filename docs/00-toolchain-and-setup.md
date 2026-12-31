@@ -97,15 +97,31 @@ toa --json evd compare evd_<hashA> evd_<hashB>
 
 ### RNL 0.4
 
-```sh
-rnl check circuit.sp
-rnl solve circuit.sp -o runs/rnl-solved
-rnl check runs/rnl-solved/circuit.sp
-rnl render runs/rnl-solved/circuit.sp -o runs/rnl-svg
-```
+Choose the drawing workflow that best matches your spatial reasoning and circuit complexity—**do not force every file through `rnl solve`**:
 
+- **Explicit coordinate drawing (preferred for models with strong spatial reasoning):** author `@PLACE`, `@ORIENT`, and `@WIRE` directly in the netlist comments alongside `@AS` semantic structure records, then validate and render directly without running the solver:
+  ```sh
+  rnl check circuit.sp
+  rnl render circuit.sp -o runs/rnl-svg
+  ```
+- **Optional semantic solving:** describe structures, alignment, and routing constraints and run `rnl solve` to fill in open geometry. For small post-solve tweaks, copy only the relevant `@PLACE`/`@ORIENT`/`@WIRE` statements out of the `type="generated"` block into an authored `@RNL` record instead of endlessly tightening solver constraints:
+  ```sh
+  rnl check circuit.sp
+  rnl solve circuit.sp -o runs/rnl-solved
+  rnl check runs/rnl-solved/circuit.sp
+  rnl render runs/rnl-solved/circuit.sp -o runs/rnl-svg
+  ```
+- **Library-level cross-object verification (Format 3 manifest):** frozen TOA 0.3 keeps `toa-tbn` unchanged and delegates cross-object `tbn` + `ifc/symbol.rnl` + `ckt` schematic validation to `toa export rnl` + `rnl check --manifest`:
+  ```sh
+  toa --json export rnl toa-lib -o library.rnl.json
+  rnl check --manifest library.rnl.json --offline
+  ```
+  `toa export rnl` stays strictly faithful to each `ckt`'s real netlist without silent substitution (for `form: extracted` parasitic `ckt` objects, never paste pre-layout `@RNL` into the extracted netlist; link the source pre-layout `ckt` and `lay` via `toa.yaml -> references.toa` as specified in `docs/03-stage-gates-and-guardrails.md`).
+
+Guidelines for both workflows:
 - Start every SPICE file using the standard collection with `* @RNL(type="header") { @VERSION("0.4"); @USE-PACKAGE(name="rnl-std-all", version="0.4"); }` after line 1 (the SPICE title).
-- Fix all **errors, violations, and warnings** until all three counts are `0`. Hints are informational suggestions, not blockers.
+- **Always include `@AS` semantic annotations** (`$DIFFERENTIAL_PAIR_N`, `$CURRENT_MIRROR_P`, `$BRANCH`, `$MATCHED_MOS`, etc.) in both explicit-coordinate and solver-assisted schematics—including PDKs that instantiate transistors via `X` subcircuit macro calls (paired with `@DEVICE` records or a PDK symbol package passed via `--rnl-path`).
+- Fix all **errors, violations, and warnings** until all three counts are `0`. Hints are informational suggestions, not blockers. Pass `--strict-rnl` to `scripts/check_project.py` at **G2+** to enforce `ifc/symbol.rnl` plus `ckt` (`form: transistor`) and `tbn` `@RNL` coverage as errors.
 
 ### Laylark 0.2 & Offline Assertion Replay
 
