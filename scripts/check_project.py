@@ -63,6 +63,7 @@ SKILL_HANDOFF_EXEMPT_PREFIXES = (
 
 LOCAL_HANDOFF_FILES = {"workspace.source.jsonl", "toa-run.json", "eval-config.json"}
 SEALED_OBJ_RE = re.compile(r"^(?:ifc|ckt|tbn|tpl|evd|adp|doc|lib|lay)_[0-9a-f]{40}$")
+SEALED_LAY_RE = re.compile(r"^lay_[0-9a-f]{40}$")
 
 
 def _strip_comment(line: str) -> str:
@@ -446,6 +447,42 @@ def _resolve_pdk_native_root(pdk_dir: Path | None) -> Path | None:
     return default_native.resolve() if default_native.is_dir() else None
 
 
+def resolve_pdk_toa_source_list(pdk_dir: Path | None) -> Path | None:
+    """Resolve active PDK's TOA source list (<pdk>/toa/library.source.jsonl or <pdks_root>/library.source.jsonl)."""
+    if not pdk_dir or not pdk_dir.is_dir():
+        return None
+    pdk_json = pdk_dir / "pdk.json"
+    if pdk_json.is_file():
+        try:
+            meta = json.loads(pdk_json.read_text(encoding="utf-8"))
+            toa_meta = meta.get("toa")
+            if isinstance(toa_meta, dict):
+                src_rel = str(toa_meta.get("source_list") or "").strip()
+                if src_rel:
+                    cand = Path(src_rel).expanduser()
+                    if not cand.is_absolute():
+                        cand = (pdk_dir / cand).resolve()
+                    if cand.is_file():
+                        return cand.resolve()
+                lib_rel = str(toa_meta.get("library_root") or "").strip()
+                if lib_rel:
+                    cand = Path(lib_rel).expanduser()
+                    if not cand.is_absolute():
+                        cand = (pdk_dir / cand).resolve()
+                    cand_list = cand / "library.source.jsonl"
+                    if cand_list.is_file():
+                        return cand_list.resolve()
+        except (json.JSONDecodeError, OSError):
+            pass
+    default_toa_list = pdk_dir / "toa" / "library.source.jsonl"
+    if default_toa_list.is_file():
+        return default_toa_list.resolve()
+    parent_list = pdk_dir.parent / "library.source.jsonl"
+    if parent_list.is_file():
+        return parent_list.resolve()
+    return None
+
+
 def _lib_declares_external_slot(lib_dir: Path, slot: str) -> bool:
     """Return True if any lay.yaml under lib_dir declares `uses.<slot>: external`."""
     if not lib_dir.is_dir():
@@ -473,6 +510,63 @@ def _lib_declares_external_slot(lib_dir: Path, slot: str) -> bool:
         if slot_re.search(uncommented):
             return True
     return False
+
+
+def _lib_missing_concrete_lay_refs(lib_dir: Path) -> list[str]:
+    """Return concrete sealed lay_<40-hex> refs declared under lib_dir that are not present inside lib_dir."""
+    if not lib_dir.is_dir():
+        return []
+    present: set[str] = set()
+    referenced: set[str] = set()
+    for dpath, dnames, fnames in os.walk(lib_dir):
+        kept: list[str] = []
+        for d in dnames:
+            if d in SKIP_DIRS or d.startswith("."):
+                continue
+            if TOA_OBJ_RE.match(d):
+                present.add(d)
+                kept.append(d)
+            else:
+                kept.append(d)
+        dnames[:] = kept
+        if "lay.yaml" not in fnames:
+            continue
+        cur_dir = Path(dpath)
+        ly_path = cur_dir / "lay.yaml"
+        try:
+            ly_data = parse_simple_yaml(ly_path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            ly_data = {}
+        uses = ly_data.get("uses")
+        if isinstance(uses, dict):
+            for val in uses.values():
+                sval = str(val or "").strip()
+                if SEALED_LAY_RE.fullmatch(sval):
+                    referenced.add(sval)
+        techmap = ly_data.get("techmap")
+        if isinstance(techmap, dict):
+            for tm_entry in techmap.values():
+                if isinstance(tm_entry, dict):
+                    src = tm_entry.get("source")
+                    if isinstance(src, dict):
+                        sobj = str(src.get("object") or "").strip()
+                        if SEALED_LAY_RE.fullmatch(sobj):
+                            referenced.add(sobj)
+        toa_path = cur_dir / "toa.yaml"
+        if toa_path.is_file():
+            try:
+                toa_data = parse_simple_yaml(toa_path.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                toa_data = {}
+            deps = toa_data.get("dependencies")
+            if isinstance(deps, dict):
+                toa_deps = deps.get("toa")
+                if isinstance(toa_deps, list):
+                    for dep in toa_deps:
+                        sdep = str(dep or "").strip()
+                        if SEALED_LAY_RE.fullmatch(sdep):
+                            referenced.add(sdep)
+    return sorted(ref for ref in referenced if ref not in present)
 
 
 def check_repo(
@@ -933,12 +1027,14 @@ def check_repo(
                 toa_rnl_paths.append(str((pdk_dir / "stdcells").resolve()))
         pdk_laylark_root = _resolve_pdk_laylark_root(pdk_dir) if has_mount else None
         pdk_native_root = _resolve_pdk_native_root(pdk_dir) if has_mount else None
+        pdk_toa_source_list = resolve_pdk_toa_source_list(pdk_dir)
 
         toa_results: list[dict[str, Any]] = []
         reported_mounts: list[str] = []
+        reported_workspaces: list[str] = []
         for lib_dir in toa_roots:
             lib_mounts: list[str] = []
-            if has_mount and pdk_laylark_root is not None:
+            if has_mount and pdk_laylark_root is not None and _lib_declares_external_slot(lib_dir, "pdk"):
                 lib_mounts.append(f"pdk={pdk_laylark_root}")
             if has_mount and pdk_native_root is not None and _lib_declares_external_slot(lib_dir, "native"):
                 lib_mounts.append(f"native={pdk_native_root}")
@@ -946,13 +1042,32 @@ def check_repo(
                 if m_spec not in reported_mounts:
                     reported_mounts.append(m_spec)
 
+            lib_workspaces: list[str] = []
+            missing_lay_refs = _lib_missing_concrete_lay_refs(lib_dir)
+            if missing_lay_refs and pdk_toa_source_list is not None:
+                ws_str = str(pdk_toa_source_list)
+                lib_workspaces.append(ws_str)
+                if pdk_dir is not None:
+                    parent_list = (pdk_dir.parent / "library.source.jsonl").resolve()
+                    if parent_list.is_file() and parent_list != pdk_toa_source_list.resolve():
+                        try:
+                            pdk_list_txt = pdk_toa_source_list.read_text(encoding="utf-8", errors="replace")
+                        except OSError:
+                            pdk_list_txt = ""
+                        if any(ref not in pdk_list_txt for ref in missing_lay_refs):
+                            lib_workspaces.append(str(parent_list))
+            for ws_item in lib_workspaces:
+                if ws_item not in reported_workspaces:
+                    reported_workspaces.append(ws_item)
+
             cmd = [
                 resolved_toa,
                 "--offline",
                 "--no-workspace",
-                "verify",
-                "--types",
             ]
+            for ws_item in lib_workspaces:
+                cmd.extend(["-w", ws_item])
+            cmd.extend(["verify", "--types"])
             for m_spec in lib_mounts:
                 cmd.extend(["--mount", m_spec])
             for r_path in toa_rnl_paths:
@@ -991,6 +1106,7 @@ def check_repo(
             "pdk_pack_kind": pdk_pack_kind,
             "rnl_paths": toa_rnl_paths,
             "mounts": reported_mounts,
+            "workspaces": reported_workspaces,
             "libraries": toa_results,
         }
     else:
@@ -1188,7 +1304,7 @@ def check_repo(
                 unchecked.append(
                     {
                         "what": f"laylark check {rel_lf}",
-                        "why": "uses external @slot mount; check after toa lay assemble with --mount",
+                        "why": "uses @slot mount; check after toa lay assemble",
                     }
                 )
                 continue

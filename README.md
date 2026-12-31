@@ -44,9 +44,9 @@ A plain-text, AI-native analog and mixed-signal (AMS) IC project template built 
    ```sh
    python scripts/check_project.py
    ```
-3. **Inspect the sealed reference 5T-OTA example (`examples/ota-5t-mock/`)**:
+3. **Inspect the self-contained reference 5T-OTA example (`examples/ota-5t-mock/`)** (bundles `mock180`'s sealed `lay_d9a871c2c6b700746f41b89b8e07bf884bcaf3aa` and `library.source.jsonl`, so opening `examples/ota-5t-mock/` directly in TOA Viewer renders the layout via **Open Laylark** with zero mount dialogs):
    ```sh
-   toa --offline --no-workspace verify --types --mount pdk="$PLAIN_ANALOG_HOME/pdks/mock180/backend/laylark/tech" --json examples/ota-5t-mock
+   toa --offline --no-workspace verify --types --rnl-path "$PLAIN_ANALOG_HOME/pdks/mock180/frontend/symbols" --json examples/ota-5t-mock
    rnl check --manifest examples/ota-5t-mock/library.rnl.json --entry ckt_91e786c2c219a94c85650ac70f0899eeba6e737c/ota_5t.sp --offline
    rnl check --manifest examples/ota-5t-mock/library.rnl.json --entry tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4/tb_ac.sp --offline
    python scripts/check_project.py --prefix "$PLAIN_ANALOG_HOME" --strict-rnl
@@ -62,8 +62,9 @@ A plain-text, AI-native analog and mixed-signal (AMS) IC project template built 
 By default, `project.yaml` targets the clean-room MIT **`mock180`** reference PDK (part of the 8-PDK lineup in `plain-analog/pdks`: 6 synthetic MIT packs `mock180`–`mock28` plus zero-Magic open foundry packs `sky130A` and `gf180mcuD`, each shipping 21 core mixed-signal `stdcells/` and `verification/pex/stack.json`) with local `ngspice` simulation and `pa-verify` headless DRC/LVS/PEX (`python scripts/run_flow.py verify --kind all`). To switch to a local read-only foundry or open-source PDK and/or a remote execution cluster:
 
 1. Set `pdk.id` in `project.yaml` and place your read-only external PDK pack out-of-tree at `$PLAIN_ANALOG_PRIVATE_PDK_HOME/<pdk.id>` or `~/.plain-analog-private/pdks/<pdk.id>` (cross-host resolution precedence: `--pdk` > `$PLAIN_ANALOG_PRIVATE_PDK_HOME/<id>` > `~/.plain-analog-private/pdks/<id>` > `project.yaml -> pdk.path` > `<prefix>/pdks/<id>`). This lets Linux servers and Windows/macOS workstations share the exact same `project.yaml` without host-specific paths.
-2. Switch `execution.simulator`, `execution.drc`, `execution.lvs`, or `execution.pex` to `seancer` or `custom`.
-3. Never commit external PDK files, private server addresses, credentials, `workspace.source.jsonl`, `toa-run.json`, or `eval-config.json` into Git. See [docs/00-toolchain-and-setup.md](docs/00-toolchain-and-setup.md) and [docs/01-pdk-and-devices.md](docs/01-pdk-and-devices.md).
+2. For open-source PDKs (`mock*`, `sky130A`, `gf180mcuD`), bind `lay.yaml` concretely with `uses: {pdk: lay_<pdk_hash>}` (look up the hash in `pdk.json -> toa.laylark_tech`) and place an untracked `workspace.source.jsonl` at the **project root** (never inside `toa-lib/`) including `<PLAIN_ANALOG_HOME>/pdks/library.source.jsonl` and `toa-lib/library.source.jsonl`; open the **project root** in TOA Viewer for one-click **Open Laylark** with zero dialogs. Reserve Mode B `uses: {pdk: external}` for commercial NDA PDKs or cross-process portable templates, and keep `frontend/models/`, `verification/`, and `callbacks/` in the `plain-analog-pdk/1` pack (`dependencies.file`) without sealing them as `doc`.
+3. Switch `execution.simulator`, `execution.drc`, `execution.lvs`, or `execution.pex` to `seancer` or `custom`.
+4. Never commit external PDK files, private server addresses, credentials, `workspace.source.jsonl`, `toa-run.json`, or `eval-config.json` into Git. See [docs/00-toolchain-and-setup.md](docs/00-toolchain-and-setup.md) and [docs/01-pdk-and-devices.md](docs/01-pdk-and-devices.md).
 
 ## Upgrading Toolchain & Syncing Template Scripts
 

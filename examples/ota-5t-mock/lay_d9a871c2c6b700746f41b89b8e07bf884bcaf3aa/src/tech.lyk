@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: MIT
+from __future__ import laylark_0_2
+
+load("devices.lyk", "Devices")
+
+
+class Tech(Devices):
+    tool_config = {"viewer": "viewer.styles.json"}
+    dbu = 1 * nm
+    grid = 0.005
+    cuts = ((0.24, 0.24, 0.06, 0.06), (0.24, 0.24, 0.06, 0.06), (0.24, 0.24, 0.06, 0.08))
+    d = {
+        "po_w": 0.18,
+        "min_wf": 0.36,
+        "ct_w": 0.2,
+        "ct_s": 0.24,
+        "od_enc_ct": 0.08,
+        "po_enc_ct": 0.08,
+        "m1_enc_ct": 0.06,
+        "bar_w": 0.32,
+        "sd_end": 0.44,
+        "sd_mid": 0.52,
+        "ct_end_center": 0.18,
+        "po_ext_od": 0.22,
+        "np_enc_od": 0.18,
+        "pp_enc_od": 0.18,
+        "nw_enc_od": 0.4,
+        "imp_enc": 0.18,
+        "min_res_w": 0.36,
+        "res_w": 0.4,
+        "res_head": 0.5,
+        "res_ct_off": 0.32,
+        "mom_fw": 0.4,
+        "default_l": 0.2,
+    }

@@ -1,0 +1,219 @@
+# SPDX-License-Identifier: MIT
+from __future__ import laylark_0_2
+
+# Geometry adapted from ted-team/openpdk sdk/geom.py (MIT, see LICENSE.openpdk).
+# Dimensions in um. A pin already draws its rectangle. Do not draw it twice.
+
+
+def _array(span, size, space, enc, grid):
+    pitch = size + space
+    count = max(1, floor((span - 2 * enc + space) / pitch))
+    used = size + (count - 1) * pitch
+    start = max(enc, round((span - used) / 2, grid))
+    return [start + i * pitch for i in range(count)]
+
+
+@abstract
+class Devices(BaseTech):
+    d: dict = ABSTRACT
+    cuts: tuple = ABSTRACT
+
+
+    # All six OA mapfiles agree. These are stream layers, not OA layer IDs.
+    l_od = layer(1, 0)
+    l_po = layer(2, 0)
+    l_ct = layer(3, 0)
+    l_nw = layer(5, 0)
+    l_np = layer(6, 0)
+    l_pp = layer(7, 0)
+    l_m1 = layer(10, 0)
+    l_m2 = layer(12, 0)
+    l_m3 = layer(14, 0)
+    l_m4 = layer(16, 0)
+    l_mtop = l_m4
+    l_res = layer(20, 1)
+    l_lvt = layer(21, 1)
+    l_hvt = layer(22, 1)
+    l_mom = layer(23, 1)
+    cut_layers = (layer(11, 0), layer(13, 0), layer(15, 0))
+
+    # The substrate is implicit. Only body pins on NP use this projection.
+    _ps = derive_layer("psub", chip_bounds().grow(0.005) - l_nw)
+    _nt = derive_layer("ntap", layer_and(l_od, l_np) & l_nw)
+    _pt = derive_layer("ptap", layer_and(l_od, l_pp) - l_nw)
+    connectivity = connectivity(
+        derive=[_ps, _nt, _pt],
+        conductors=[l_od, l_po, l_nw, _ps, l_m1, l_m2, l_m3, l_m4],
+        stop={l_od: l_po, l_po: l_res},
+        pin_map={l_np: _ps},
+        connect=[
+            connect(l_ct, [l_od, l_po], l_m1),
+            connect(_nt, l_od, l_nw),
+            connect(_pt, l_od, _ps),
+            connect(cut_layers[0], l_m1, l_m2),
+            connect(cut_layers[1], l_m2, l_m3),
+            connect(cut_layers[2], l_m3, l_m4),
+        ],
+    )
+
+    def routing_layers(self) -> tuple:
+        return (self.l_m1, self.l_m2, self.l_m3, self.l_m4)
+
+    def via_array(self, lower: Layer, upper: Layer, cols: int, rows: int) -> Structure:
+        metals = self.routing_layers()
+        for i in range(3):
+            if metals[i:i + 2] == (lower, upper):
+                return self.via(i, cols, rows)
+        fail("expected ascending adjacent metals")
+
+    @cell(name="VIA_{arg_hash()}")
+    def via(self, i: int, cols: int, rows: int) -> Structure:
+        if i < 0 or i >= 3 or cols < 1 or rows < 1:
+            fail("invalid via array")
+        size, space, lo, hi = self.cuts[i]
+        pitch = size + space
+        w = (cols - 1) * pitch + size
+        h = (rows - 1) * pitch + size
+        x = -floor(w / 2, self.grid)
+        y = -floor(h / 2, self.grid)
+        extent = box((x, y), (x + w, y + h))
+        metals = self.routing_layers()
+        place(extent.grow(lo), layer=metals[i])
+        place(extent.grow(hi), layer=metals[i + 1])
+        for c in range(cols):
+            for r in range(rows):
+                a = x + c * pitch
+                b = y + r * pitch
+                place(box((a, b), (a + size, b + size)), layer=self.cut_layers[i])
+        assert_count(sel.own(self.cut_layers[i]), cols * rows, name="cuts")
+
+    def _contact(self, term, x, ys, h, resistor):
+        d = self.d
+        ct = d["ct_w"]
+        half = d["bar_w"] / 2
+        low = ys[0] - d["m1_enc_ct"]
+        high = ys[-1] + ct + d["m1_enc_ct"]
+        if resistor:
+            low = min(0, low)
+            high = max(h, high)
+        place(pin(term, layer=self.l_m1, direction="inout", shape=box((x - half, low), (x + half, high))))
+        for y in ys:
+            place(box((x - ct / 2, y), (x + ct / 2, y + ct)), layer=self.l_ct)
+
+    @cell(name="TAP_{arg_hash()}")
+    def tap(self, well: bool) -> Structure:
+        d = self.d
+        od = box((-0.35, -0.35), (0.35, 0.35))
+        place(od, layer=self.l_od)
+        if well:
+            place(od.grow(d["nw_enc_od"]), layer=self.l_nw)
+        place(od.grow(d["imp_enc"]), layer=self.l_np if well else self.l_pp)
+        r = d["ct_w"] / 2
+        place(box((-r, -r), (r, r)), layer=self.l_ct)
+        place(pin("B", layer=self.l_m1, shape=od))
+
+    # The CMOS API accepts width PER FINGER. OpenPDK w is TOTAL width.
+    def NMOS(self, w: num, l: num, nf: int=1) -> Structure:
+        return self.nch(w * nf, l, nf)
+
+    def PMOS(self, w: num, l: num, nf: int=1) -> Structure:
+        return self.pch(w * nf, l, nf)
+
+    def nch(self, w: num=1, l: num | None=None, nf: int=1) -> Structure:
+        return self.mos("n", "svt", w, self.d["default_l"] if l == None else l, nf)
+
+    def pch(self, w: num=1, l: num | None=None, nf: int=1) -> Structure:
+        return self.mos("p", "svt", w, self.d["default_l"] if l == None else l, nf)
+
+    def nch_lvt(self, w: num=1, l: num | None=None, nf: int=1) -> Structure:
+        return self.mos("n", "lvt", w, self.d["default_l"] if l == None else l, nf)
+
+    def pch_lvt(self, w: num=1, l: num | None=None, nf: int=1) -> Structure:
+        return self.mos("p", "lvt", w, self.d["default_l"] if l == None else l, nf)
+
+    def nch_hvt(self, w: num=1, l: num | None=None, nf: int=1) -> Structure:
+        return self.mos("n", "hvt", w, self.d["default_l"] if l == None else l, nf)
+
+    def pch_hvt(self, w: num=1, l: num | None=None, nf: int=1) -> Structure:
+        return self.mos("p", "hvt", w, self.d["default_l"] if l == None else l, nf)
+
+    @cell(name="MOS_{arg_hash()}")
+    def mos(self, pol: str, vt: str, w: num, l: num, nf: int) -> Structure:
+        d = self.d
+        if pol not in ("n", "p") or vt not in ("svt", "lvt", "hvt") or nf < 1:
+            fail("invalid MOS family or finger count")
+        wf = round(round(w, self.grid) / nf, self.grid)
+        length = round(l, self.grid)
+        if wf < d["min_wf"] or length < d["po_w"]:
+            fail("invalid MOS finger width or length")
+        side = d["sd_end"]
+        mid = d["sd_mid"]
+        span = 2 * side + nf * length + (nf - 1) * mid
+        od = box((0, 0), (span, wf))
+        place(od, layer=self.l_od)
+        ext = d["po_ext_od"]
+        for i in range(nf):
+            x = side + i * (length + mid)
+            place(pin("G", layer=self.l_po, direction="inout", shape=box((x, -ext), (x + length, wf + ext))))
+        ys = _array(wf, d["ct_w"], d["ct_s"], d["od_enc_ct"], self.grid)
+        end = d["ct_end_center"]
+        for i in range(nf + 1):
+            x = side + i * length + (i - 1) * mid + mid / 2
+            if i == 0:
+                x = end
+            elif i == nf:
+                x = span - end
+            self._contact("S" if i % 2 == 0 else "D", x, ys, wf, False)
+        if pol == "p":
+            place(od.grow(d["pp_enc_od"]), layer=self.l_pp)
+            place(pin("B", layer=self.l_nw, direction="inout", shape=od.grow(d["nw_enc_od"])))
+        else:
+            place(od.grow(d["np_enc_od"]), layer=self.l_np)
+            place(pin("B", layer=self.l_np, direction="inout", shape=od), render_pin=False)
+        if vt != "svt":
+            place(od.grow(d["imp_enc"]), layer=self.l_lvt if vt == "lvt" else self.l_hvt)
+        assert_count(sel.own(self.l_ct), len(ys) * (nf + 1), name="diffusion_contacts")
+
+    @cell(name="RP_{arg_hash()}")
+    def rpoly(self, w: num=1, l: num=4) -> Structure:
+        d = self.d
+        width = round(w, self.grid)
+        length = round(l, self.grid)
+        if width < d["min_res_w"] or length < d["res_w"]:
+            fail("invalid poly resistor dimensions")
+        head = d["res_head"]
+        pad = ceil(max(0, (d["res_w"] - width) / 2), self.grid)
+        place(box((-head, 0), (length + head, width)), layer=self.l_po)
+        place(box((0, -pad), (length, width + pad)), layer=self.l_res)
+        ys = _array(width, d["ct_w"], d["ct_s"], d["po_enc_ct"], self.grid)
+        self._contact("A", -d["res_ct_off"], ys, width, True)
+        self._contact("B", length + d["res_ct_off"], ys, width, True)
+        assert_count(sel.own(self.l_ct), 2 * len(ys), name="resistor_contacts")
+
+    @cell(name="MOM_{arg_hash()}")
+    def mom(self, l: num=4, m: int=4, botLayer: int=2, topLayer: int=2) -> Structure:
+        length = round(l, self.grid)
+        fw = self.d["mom_fw"]
+        if length <= fw or m < 2 or botLayer < 1 or topLayer > 4 or botLayer > topLayer:
+            fail("invalid MOM dimensions or metal range")
+        span = (2 * m - 1) * fw
+        bus = length + 2 * fw
+        place(box((0, 0), (span, bus + fw)), layer=self.l_mom)
+        for i in range(botLayer - 1, topLayer):
+            metal = self.routing_layers()[i]
+            for term, y in [("A", 0), ("B", bus)]:
+                bar = box((0, y), (span, y + fw))
+                if i == botLayer - 1:
+                    place(pin(term, layer=metal, direction="inout", shape=bar))
+                else:
+                    place(bar, layer=metal)
+                if i < topLayer - 1:
+                    size, space, lo, hi = self.cuts[i]
+                    b = y + round((fw - size) / 2, self.grid)
+                    for x in _array(span, size, space, max(lo, hi), self.grid):
+                        place(box((x, b), (x + size, b + size)), layer=self.cut_layers[i])
+            for j in range(m):
+                a = 2 * j * fw
+                b = fw if j % 2 == 0 else 2 * fw
+                place(box((a, b), (a + fw, b + length)), layer=metal)
+        assert_count(sel.own(self.l_mom), 1, name="mom_marker")

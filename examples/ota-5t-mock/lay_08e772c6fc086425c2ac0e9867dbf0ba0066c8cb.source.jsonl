@@ -1,0 +1,5 @@
+{"toa": "source/2"}
+{"object": "lay_08e772c6fc086425c2ac0e9867dbf0ba0066c8cb", "label": "ota-5t/ota-5t.g1", "dependencies": ["ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6", "ckt_91e786c2c219a94c85650ac70f0899eeba6e737c", "lay_d9a871c2c6b700746f41b89b8e07bf884bcaf3aa"], "license": "MIT"}
+{"object": "ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6", "license": "MIT", "sources": [{"local": "examples/ota-5t-mock/ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6"}]}
+{"object": "ckt_91e786c2c219a94c85650ac70f0899eeba6e737c", "dependencies": ["ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6"], "license": "MIT", "sources": [{"local": "examples/ota-5t-mock/ckt_91e786c2c219a94c85650ac70f0899eeba6e737c"}]}
+{"object": "lay_d9a871c2c6b700746f41b89b8e07bf884bcaf3aa", "license": "MIT", "sources": [{"local": "examples/ota-5t-mock/lay_d9a871c2c6b700746f41b89b8e07bf884bcaf3aa"}]}

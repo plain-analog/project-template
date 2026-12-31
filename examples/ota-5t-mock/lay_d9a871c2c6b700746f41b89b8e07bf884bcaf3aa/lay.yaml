@@ -1,0 +1,8 @@
+kind: laylark
+language: laylark_0_2
+classes:
+  devices.lyk:Devices: {tech: Devices}
+  tech.lyk:Tech: {tech: Tech}
+techmap:
+  Devices: {abstract: true, source: {self: devices.lyk}, bases: [BaseTech]}
+  Tech: {abstract: false, source: {self: tech.lyk}, bases: [Devices]}

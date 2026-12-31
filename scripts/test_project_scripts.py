@@ -680,6 +680,161 @@ class TestCheckProject(unittest.TestCase):
             self.assertIn("ckt_draft-tr-miss/amp.sp", calls[0])
             self.assertIn("tbn_draft-tb-ok/tb_ok.sp", calls[1])
 
+    def test_concrete_pdk_toa_binding_workspace_and_self_contained_skip(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-pdktoa-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            _make_minimal_repo(root, toa_lib="toa-lib")
+
+            pdk_hash = "lay_" + "d" * 40
+            pdks_root = tmp / "pdks"
+            pdk_dir = pdks_root / "demo-pdk"
+            _write_lf(
+                pdk_dir / "pdk.json",
+                json.dumps(
+                    {
+                        "schema": "plain-analog-pdk/1",
+                        "id": "demo-pdk",
+                        "maturity": "placeholder",
+                        "toa": {
+                            "laylark_tech": pdk_hash,
+                            "library_root": "toa",
+                            "source_list": "toa/library.source.jsonl",
+                        },
+                    }
+                )
+                + "\n",
+            )
+            pdk_toa_list = pdk_dir / "toa" / "library.source.jsonl"
+            _write_lf(
+                pdk_toa_list,
+                "\n".join(
+                    [
+                        json.dumps({"toa": "source/2"}),
+                        json.dumps({"object": pdk_hash, "sources": [{"local": pdk_hash}], "latest": True}),
+                    ]
+                )
+                + "\n",
+            )
+            _write_lf(pdk_dir / "backend" / "laylark" / "tech" / "tech.lyk", "# tech\n")
+
+            lay_dir = root / "toa-lib" / "lay_draft-ota"
+            _write_lf(
+                lay_dir / "toa.yaml",
+                f"toa: 1\ntype: lay\ntitle: OTA\nlicense: MIT\ndependencies:\n  toa:\n  - {pdk_hash}\n",
+            )
+            _write_lf(
+                lay_dir / "lay.yaml",
+                "\n".join(
+                    [
+                        "kind: laylark",
+                        "language: laylark_0_2",
+                        "uses:",
+                        f"  pdk: {pdk_hash}",
+                        "techmap:",
+                        f"  Tech: {{abstract: false, source: {{object: {pdk_hash}, path: tech.lyk}}, bases: [BaseTech]}}",
+                    ]
+                )
+                + "\n",
+            )
+
+            log_toa = tmp / "toa_pdktoa_calls.jsonl"
+            mock_toa = tmp / "mock_toa_pdktoa.py"
+            _write_lf(
+                mock_toa,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "args = sys.argv[1:]",
+                        f"with open({str(log_toa)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps(args) + '\\n')",
+                        "if '--help' in args:",
+                        "    print('toa verify TARGET... [--types [--mount SLOT=LAY|DIR]... [--rnl-path DIR]...]')",
+                        "    sys.exit(0)",
+                        "print(json.dumps({'kind': 'result', 'ok': True, 'errors': 0, 'warnings': 0, 'unchecked': []}))",
+                    ]
+                )
+                + "\n",
+            )
+            toa_shim = _make_shim(tmp / "bin", "toa", mock_toa)
+
+            # 1. External concrete PDK lay_<hash>: passes -w <pdk>/toa/library.source.jsonl and NO --mount
+            res_ext = check_project.check_repo(
+                root, str(toa_shim), "__none__", "__none__", pdk_override=str(pdk_dir)
+            )
+            self.assertTrue(res_ext["ok"], res_ext["errors"])
+            tv_ext = res_ext["checks"]["toa_verify"]
+            self.assertEqual(tv_ext["mounts"], [])
+            self.assertEqual(tv_ext["workspaces"], [str(pdk_toa_list.resolve())])
+            calls = [json.loads(ln) for ln in log_toa.read_text(encoding="utf-8").splitlines()]
+            verify_ext = calls[-1]
+            self.assertIn("-w", verify_ext)
+            self.assertIn(str(pdk_toa_list.resolve()), verify_ext)
+            self.assertNotIn("--mount", verify_ext)
+
+            # 2. Fallback to parent <pdks_root>/library.source.jsonl when <pdk>/toa/library.source.jsonl is absent
+            pdk_toa_list.unlink()
+            parent_list = pdks_root / "library.source.jsonl"
+            _write_lf(
+                parent_list,
+                "\n".join(
+                    [
+                        json.dumps({"toa": "source/2"}),
+                        json.dumps({"object": pdk_hash, "sources": [{"local": f"demo-pdk/toa/{pdk_hash}"}], "latest": True}),
+                    ]
+                )
+                + "\n",
+            )
+            res_par = check_project.check_repo(
+                root, str(toa_shim), "__none__", "__none__", pdk_override=str(pdk_dir)
+            )
+            self.assertTrue(res_par["ok"], res_par["errors"])
+            self.assertEqual(res_par["checks"]["toa_verify"]["workspaces"], [str(parent_list.resolve())])
+
+            # 3. Self-contained library (bundles pdk_hash inside toa-lib): passes neither -w nor --mount
+            _write_lf(root / "toa-lib" / pdk_hash / "toa.yaml", "toa: 1\ntype: lay\ntitle: demo-tech\nlicense: MIT\n")
+            _write_lf(root / "toa-lib" / pdk_hash / "lay.yaml", "kind: laylark\nlanguage: laylark_0_2\n")
+            res_self = check_project.check_repo(
+                root, str(toa_shim), "__none__", "__none__", pdk_override=str(pdk_dir)
+            )
+            self.assertTrue(res_self["ok"], res_self["errors"])
+            self.assertEqual(res_self["checks"]["toa_verify"]["workspaces"], [])
+            self.assertEqual(res_self["checks"]["toa_verify"]["mounts"], [])
+            calls_after = [json.loads(ln) for ln in log_toa.read_text(encoding="utf-8").splitlines()]
+            self.assertNotIn("-w", calls_after[-1])
+            self.assertNotIn("--mount", calls_after[-1])
+
+    def test_repo_ota_5t_mock_strict_rnl_zero_errors_warnings(self) -> None:
+        res = check_project.check_repo(REPO_ROOT, "__none__", "__none__", "__none__", strict_rnl=True)
+        self.assertTrue(res["ok"], res["errors"])
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(res["warnings"], [])
+        cov = res["checks"]["rnl_coverage"]
+        self.assertTrue(cov["ok"])
+        self.assertTrue(cov["strict"])
+        self.assertEqual(cov["missing"], [])
+        self.assertGreaterEqual(res["checks"]["toa_hygiene"]["objects_checked"], 9)
+
+        ex_dir = REPO_ROOT / "examples" / "ota-5t-mock"
+        lib_src = ex_dir / "library.source.jsonl"
+        self.assertTrue(lib_src.is_file())
+        raw = lib_src.read_bytes()
+        self.assertNotIn(b"\r", raw)
+        recs = [json.loads(ln) for ln in raw.decode("utf-8").splitlines() if ln.strip()]
+        self.assertEqual(recs[0], {"toa": "source/2"})
+        objs = {r["object"]: r for r in recs[1:]}
+        self.assertEqual(len(objs), 9)
+        for required_obj in (
+            "lay_d9a871c2c6b700746f41b89b8e07bf884bcaf3aa",
+            "lay_08e772c6fc086425c2ac0e9867dbf0ba0066c8cb",
+            "evd_7fd040c2660d0fb30a24b6fedc86c71f0da166d6",
+        ):
+            self.assertIn(required_obj, objs)
+            self.assertTrue(objs[required_obj].get("latest"))
+            local_path = objs[required_obj]["sources"][0]["local"]
+            self.assertEqual(local_path, required_obj)
+            self.assertNotIn("\\", local_path)
+
 
 class TestRunFlow(unittest.TestCase):
     def test_external_workspace_source_jsonl_spec51(self) -> None:
@@ -4045,6 +4200,220 @@ class TestRunFlow(unittest.TestCase):
             )
             self.assertEqual(p_direct.returncode, 0, p_direct.stdout + p_direct.stderr)
             self.assertEqual(json.loads(p_direct.stdout)["layout_ref"], expected_lay_ref)
+
+    def test_concrete_pdk_workspace_source2_includes_and_mountless_layout_placeholder(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-conc-lay-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            _make_minimal_repo(root, toa_lib="toa-lib")
+
+            pdk_hash = "lay_" + "c" * 40
+            pdks_root = tmp / "pdks"
+            pdk_dir = pdks_root / "demo-pdk"
+            _write_lf(
+                pdk_dir / "pdk.json",
+                json.dumps(
+                    {
+                        "schema": "plain-analog-pdk/1",
+                        "id": "demo-pdk",
+                        "maturity": "placeholder",
+                        "toa": {
+                            "laylark_tech": pdk_hash,
+                            "library_root": "toa",
+                            "source_list": "toa/library.source.jsonl",
+                        },
+                    }
+                )
+                + "\n",
+            )
+            pdk_toa_list = pdk_dir / "toa" / "library.source.jsonl"
+            _write_lf(
+                pdk_toa_list,
+                "\n".join(
+                    [
+                        json.dumps({"toa": "source/2"}),
+                        json.dumps({"object": pdk_hash, "sources": [{"local": pdk_hash}], "latest": True}),
+                    ]
+                )
+                + "\n",
+            )
+            _write_lf(pdk_dir / "frontend" / "models" / "models.lib", "* models\n")
+            _write_lf(root / "toa-lib" / "library.source.jsonl", json.dumps({"toa": "source/2"}) + "\n")
+
+            # 1. Project-root workspace.source.jsonl (external=False) uses POSIX forward-slash include records
+            root_ws = run_flow.write_workspace_list(root, pdk_dir, root=root, external=False)
+            self.assertEqual(root_ws, root / "workspace.source.jsonl")
+            ws_bytes = root_ws.read_bytes()
+            self.assertNotIn(b"\r", ws_bytes)
+            self.assertNotIn(b"\\", ws_bytes)
+            ws_recs = [json.loads(ln) for ln in ws_bytes.decode("utf-8").splitlines()]
+            self.assertEqual(ws_recs[0], {"toa": "source/2"})
+            self.assertEqual(
+                ws_recs[1],
+                {"include": "library.source.jsonl", "sources": [{"local": (pdk_dir / "toa").resolve().as_posix()}]},
+            )
+            self.assertEqual(
+                ws_recs[2],
+                {"include": "library.source.jsonl", "sources": [{"local": "toa-lib"}]},
+            )
+            root_ws.unlink()
+
+            # 2. Fallback to parent <pdks_root>/library.source.jsonl when <pdk>/toa/library.source.jsonl is absent
+            pdk_toa_list.unlink()
+            parent_list = pdks_root / "library.source.jsonl"
+            _write_lf(parent_list, json.dumps({"toa": "source/2"}) + "\n")
+            root_ws_par = run_flow.write_workspace_list(root, pdk_dir, root=root, external=False)
+            ws_par_recs = [json.loads(ln) for ln in root_ws_par.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(
+                ws_par_recs[1],
+                {"include": "library.source.jsonl", "sources": [{"local": pdks_root.resolve().as_posix()}]},
+            )
+            root_ws_par.unlink()
+            parent_list.unlink()
+            _write_lf(
+                pdk_toa_list,
+                "\n".join(
+                    [
+                        json.dumps({"toa": "source/2"}),
+                        json.dumps({"object": pdk_hash, "sources": [{"local": pdk_hash}], "latest": True}),
+                    ]
+                )
+                + "\n",
+            )
+
+            # 3. run_flow.py layout with concrete uses: {pdk: lay_<hash>} skips --mount, passes -w with PDK include,
+            #    and injects maturity='placeholder' onto roots[lay_<hash>] in eval-config.placeholder.json
+            lay_dir = root / "toa-lib" / "lay_draft-conc"
+            _write_lf(
+                lay_dir / "toa.yaml",
+                f"toa: 1\ntype: lay\ntitle: Concrete\nlicense: MIT\ndependencies:\n  toa:\n  - {pdk_hash}\n",
+            )
+            _write_lf(
+                lay_dir / "lay.yaml",
+                "\n".join(
+                    [
+                        "kind: laylark",
+                        "language: laylark_0_2",
+                        "uses:",
+                        f"  pdk: {pdk_hash}",
+                    ]
+                )
+                + "\n",
+            )
+            _write_lf(lay_dir / "src" / "main.lyk", 'load("@pdk/tech.lyk", "Tech")\n')
+
+            toa_seen_ws = tmp / "toa_seen_ws.json"
+            ll_log = tmp / "ll_conc_calls.jsonl"
+            mock_toa = tmp / "mock_toa_conc.py"
+            _write_lf(
+                mock_toa,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        "ws = Path(args[args.index('-w') + 1])",
+                        f"Path({str(toa_seen_ws)!r}).write_text(json.dumps({{'args': args, 'ws_lines': ws.read_text(encoding='utf-8').splitlines()}}), encoding='utf-8')",
+                        "out_dir = Path(args[args.index('-o') + 1])",
+                        "out_dir.mkdir(parents=True, exist_ok=True)",
+                        "cfg = {",
+                        "    'schema': 'laylark.eval_config',",
+                        "    'schema_version': '0.2',",
+                        "    'entry_root': 'lay_draft-conc',",
+                        "    'roots': {",
+                        f"        'lay_draft-conc': {{'path': {(lay_dir / 'src').resolve().as_posix()!r}, 'mounts': {{'pdk': {pdk_hash!r}}}}},",
+                        f"        {pdk_hash!r}: {{'path': {(pdk_dir / 'toa' / pdk_hash / 'src').resolve().as_posix()!r}, 'mounts': {{}}}},",
+                        "    },",
+                        "}",
+                        "(out_dir / 'eval-config.json').write_text(json.dumps(cfg, indent=2) + '\\n', encoding='utf-8')",
+                        "print(json.dumps({'kind': 'result', 'ok': True}))",
+                    ]
+                )
+                + "\n",
+            )
+            mock_ll = tmp / "mock_ll_conc.py"
+            _write_lf(
+                mock_ll,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        f"with open({str(ll_log)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps(args) + '\\n')",
+                        "if args and args[0] == 'build':",
+                        "    out_d = Path(args[args.index('--out-dir') + 1])",
+                        "    out_d.mkdir(parents=True, exist_ok=True)",
+                        "    (out_d / 'layout.gds').write_bytes(b'GDS')",
+                        "    (out_d / 'check-evidence.json').write_text('{}', encoding='utf-8')",
+                        "elif args and args[0] == 'assert':",
+                        "    rep = Path(args[args.index('--out') + 1])",
+                        "    rep.write_text(json.dumps({'completed': True}), encoding='utf-8')",
+                        "    print(json.dumps({'type': 'result', 'status': 'ok', 'report': {'completed': True}}))",
+                        "    sys.exit(0)",
+                        "print(json.dumps({'type': 'result', 'status': 'ok'}))",
+                    ]
+                )
+                + "\n",
+            )
+            toa_shim = _make_shim(tmp / "bin", "toa", mock_toa)
+            ll_shim = _make_shim(tmp / "bin", "laylark", mock_ll)
+
+            env_clean = dict(os.environ)
+            for k in ("PLAIN_ANALOG_HOME", "PLAIN_ANALOG_PRIVATE_PDK_HOME"):
+                env_clean.pop(k, None)
+            p = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--pdk",
+                    str(pdk_dir),
+                    "--toa",
+                    str(toa_shim),
+                    "--laylark",
+                    str(ll_shim),
+                    "--json",
+                    "layout",
+                    "--lay",
+                    "lay_draft-conc",
+                    "--run-id",
+                    "ut-conc-1",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_clean,
+            )
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            out = json.loads(p.stdout)
+            self.assertEqual(out["status"], "verified")
+            self.assertEqual(out["pdk_maturity"], "placeholder")
+            self.assertFalse(out["production"])
+
+            seen = json.loads(toa_seen_ws.read_text(encoding="utf-8"))
+            self.assertNotIn("--mount", seen["args"])
+            self.assertIn("-w", seen["args"])
+            ws_parsed = [json.loads(ln) for ln in seen["ws_lines"]]
+            self.assertIn(
+                {"include": "library.source.jsonl", "sources": [{"local": (pdk_dir / "toa").resolve().as_posix()}]},
+                ws_parsed,
+            )
+            self.assertIn(
+                {"include": "library.source.jsonl", "sources": [{"local": (root / "toa-lib").resolve().as_posix()}]},
+                ws_parsed,
+            )
+
+            asm_dir = Path(out["run_dir"]) / "assemble"
+            orig_cfg = json.loads((asm_dir / "eval-config.json").read_text(encoding="utf-8"))
+            self.assertNotIn("maturity", orig_cfg["roots"][pdk_hash])
+            ph_cfg = json.loads((asm_dir / "eval-config.placeholder.json").read_text(encoding="utf-8"))
+            self.assertEqual(ph_cfg["roots"][pdk_hash]["maturity"], "placeholder")
+
+            ll_calls = [json.loads(ln) for ln in ll_log.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(any(str(asm_dir / "eval-config.placeholder.json") in c for c in ll_calls))
+            self.assertTrue(all("--production" not in c for c in ll_calls))
 
 
 if __name__ == "__main__":

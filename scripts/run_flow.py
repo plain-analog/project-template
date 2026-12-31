@@ -39,6 +39,7 @@ from check_project import (  # noqa: E402
     parse_simple_yaml,
     resolve_pdk_dir,
     resolve_pdk_pack_kind,
+    resolve_pdk_toa_source_list,
     resolve_prefix,
 )
 
@@ -263,11 +264,15 @@ def write_workspace_list(
     *,
     external: bool = True,
     extra_model_files: list[str] | None = None,
+    lib_dir: Path | None = None,
 ) -> Path:
-    """Create a TOA 0.3.1 Spec 5.1 compliant workspace.source.jsonl outside library directories.
+    """Create a TOA 0.3 Spec 5.1 compliant workspace.source.jsonl outside library directories.
 
     Places the file under `<tempdir>/plain-analog-ws/` when `external=True` so `toa` honors
-    machine-local `file` lines even when the repository root holds `library.source.jsonl`.
+    machine-local `file` and `include` lines even when the repository root holds
+    `library.source.jsonl`. When `external=False` (for example, writing a project-root
+    `workspace.source.jsonl` outside `toa-lib/`), includes relative POSIX `local` paths for
+    project libraries under the workspace directory and POSIX paths for external PDK TOA lists.
     """
     tag = hashlib.sha1(str(run_dir.resolve()).encode("utf-8")).hexdigest()[:8]
     if external:
@@ -278,16 +283,42 @@ def write_workspace_list(
     else:
         ws_path = run_dir / "workspace.source.jsonl"
 
+    ws_base = ws_path.parent.resolve()
     lines = [json.dumps({"toa": "source/2"})]
-    if root is not None and (root / "library.source.jsonl").is_file():
+    seen_includes: set[Path] = set()
+
+    def _add_include(src_list_path: Path | None) -> None:
+        if src_list_path is None or not src_list_path.is_file():
+            return
+        resolved = src_list_path.resolve()
+        if resolved in seen_includes:
+            return
+        seen_includes.add(resolved)
+        inc_dir = resolved.parent
+        if inc_dir != ws_base and ws_base in inc_dir.parents:
+            local_ref = inc_dir.relative_to(ws_base).as_posix()
+        else:
+            local_ref = inc_dir.as_posix()
         lines.append(
             json.dumps(
                 {
-                    "include": "library.source.jsonl",
-                    "sources": [{"local": root.resolve().as_posix()}],
+                    "include": resolved.name,
+                    "sources": [{"local": local_ref}],
                 }
             )
         )
+
+    # 1. Active PDK TOA library list (<pdk>/toa/library.source.jsonl or <pdks_root>/library.source.jsonl)
+    _add_include(resolve_pdk_toa_source_list(pdk_dir))
+
+    # 2. Project root and library source lists (root/library.source.jsonl, lib_dir/library.source.jsonl, toa-lib/library.source.jsonl)
+    if root is not None:
+        _add_include(root / "library.source.jsonl")
+    if lib_dir is not None:
+        _add_include(lib_dir / "library.source.jsonl")
+    elif root is not None:
+        _add_include(root / "toa-lib" / "library.source.jsonl")
+
     seen_names: set[str] = set()
     if pdk_dir and pdk_dir.is_dir():
         models_dir = pdk_dir / "frontend" / "models"
@@ -2193,7 +2224,7 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
 
     run_dir = make_run_dir(root, project, "sim", args.run_id)
     ws_path = write_workspace_list(
-        run_dir, pdk_dir, root=root, extra_model_files=extra_model_files or None
+        run_dir, pdk_dir, root=root, extra_model_files=extra_model_files or None, lib_dir=lib_dir
     )
     sim_dir = run_dir / "assemble"
 
@@ -2455,7 +2486,7 @@ def cmd_layout(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
     pdk_pack_kind = resolve_pdk_pack_kind(pdk_dir)
     is_stub_pdk = pdk_pack_kind == "stub"
     run_dir = make_run_dir(root, project, "layout", args.run_id)
-    ws_path = write_workspace_list(run_dir, pdk_dir, root=root)
+    ws_path = write_workspace_list(run_dir, pdk_dir, root=root, lib_dir=lib_dir)
     asm_dir = run_dir / "assemble"
     # Keep Laylark --out-dir strictly disjoint from assemble/ and eval-config.json
     build_dir = run_dir / "out"

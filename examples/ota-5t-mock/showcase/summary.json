@@ -23,9 +23,10 @@
     "ckt": "ckt_91e786c2c219a94c85650ac70f0899eeba6e737c",
     "tbn": "tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4",
     "tpl": "tpl_1952bb5aed6aa41bb082e4be64954ba383cfc968",
-    "lay": "lay_316273e9a072472de98c9cac53d4be1d4c72a60c",
+    "pdk_lay": "lay_d9a871c2c6b700746f41b89b8e07bf884bcaf3aa",
+    "lay": "lay_08e772c6fc086425c2ac0e9867dbf0ba0066c8cb",
     "evd": {
-      "tt": "evd_4f9fb3ef63d728e06cd92fb5c7acf85f7c6d6b5c",
+      "tt": "evd_7fd040c2660d0fb30a24b6fedc86c71f0da166d6",
       "ss": "evd_910d15148d32975bbeed90b7673fc0638b588f33",
       "ff": "evd_c860acd475bdc92701d2b31450651d2e911c6ffe"
     }
@@ -51,7 +52,7 @@
       "test": "ac_op/tt/nom",
       "corner": "tt",
       "temp_c": 27,
-      "evd": "evd_4f9fb3ef63d728e06cd92fb5c7acf85f7c6d6b5c",
+      "evd": "evd_7fd040c2660d0fb30a24b6fedc86c71f0da166d6",
       "dc_gain_db": 43.7006,
       "ugbw_hz": 48073689.81,
       "ugbw_mhz": 48.07,
