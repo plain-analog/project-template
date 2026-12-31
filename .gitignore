@@ -10,6 +10,7 @@ workspace.source.jsonl
 toa-run.json
 eval-config.json
 library.rnl.json
+!examples/ota-5t-mock/library.rnl.json
 
 # Raw simulation waveforms and large binary archives
 *.raw

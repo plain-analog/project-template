@@ -1,0 +1,53 @@
+{
+  "format": 3,
+  "kind": "library",
+  "entries": [
+    "ckt_91e786c2c219a94c85650ac70f0899eeba6e737c/ota_5t.sp",
+    "tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4/tb_ac.sp"
+  ],
+  "config": {
+    "autoInclude": false
+  },
+  "name": "ota-5t-mock",
+  "leaves": [
+    "nch",
+    "pch"
+  ],
+  "paths": [
+    {
+      "path": "ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6",
+      "for": [
+        "package"
+      ]
+    }
+  ],
+  "files": {
+    "ckt_91e786c2c219a94c85650ac70f0899eeba6e737c/ota_5t.sp": {
+      "label": "Five-transistor differential OTA (mock180)",
+      "symbol": "ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6/symbol.rnl",
+      "src": "ckt_91e786c2c219a94c85650ac70f0899eeba6e737c/ota_5t.sp",
+      "format": "spice",
+      "definitions": [
+        "ota_5t"
+      ]
+    },
+    "ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6/symbol.rnl": {
+      "src": "ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6/symbol.rnl",
+      "format": "rnl"
+    },
+    "tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4/tb_ac.sp": {
+      "label": "Five-transistor OTA open-loop AC and DC operating-point testbench (mock180)",
+      "src": "tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4/tb_ac.sp",
+      "format": "spice",
+      "definitions": [],
+      "redirects": {
+        "subckt": {
+          "ota_5t": {
+            "to": "ckt_91e786c2c219a94c85650ac70f0899eeba6e737c/ota_5t.sp",
+            "definition": "ota_5t"
+          }
+        }
+      }
+    }
+  }
+}

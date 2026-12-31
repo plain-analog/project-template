@@ -51,6 +51,7 @@ With `plain-analog/tools` + `mock180` installed at `$PLAIN_ANALOG_HOME`:
 ```sh
 # 1. Verify all sealed TOA objects and Format 3 RNL library (ckt + tbn + ifc/symbol.rnl)
 toa --offline --no-workspace verify --types --mount pdk="$PLAIN_ANALOG_HOME/pdks/mock180/backend/laylark/tech" --json examples/ota-5t-mock
+toa --offline --no-workspace export rnl examples/ota-5t-mock -o examples/ota-5t-mock/library.rnl.json --json
 rnl check --manifest examples/ota-5t-mock/library.rnl.json --entry ckt_91e786c2c219a94c85650ac70f0899eeba6e737c/ota_5t.sp --offline
 rnl check --manifest examples/ota-5t-mock/library.rnl.json --entry tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4/tb_ac.sp --offline
 python scripts/check_project.py --prefix "$PLAIN_ANALOG_HOME" --strict-rnl
