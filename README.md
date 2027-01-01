@@ -33,13 +33,17 @@ A plain-text, AI-native analog and mixed-signal (AMS) IC project template built 
 
 ## Quick Start
 
-1. **Install the PlainAnalog toolchain** using [`plain-analog/tools`](https://github.com/plain-analog/tools) (installs core tools, `ngspice`, `pa-verify`, and `mock180` automatically with zero overrides):
+1. **Install the PlainAnalog toolchain** using [`plain-analog/tools`](https://github.com/plain-analog/tools) (modular toolboxes `plain-core`, `open-sim`, `open-pv`, `remote-eda`, `viewers`; defaults to `--profile core`, with `--profile minimal` kept as a compatibility alias, installing `plain-core`, `ngspice`, `pa-verify`, `seancer`, and `mock180` automatically with zero overrides):
    ```sh
    ./install.sh                                                  # Linux/macOS (Windows: .\install.ps1)
    # Or invoke bootstrap.py directly:
-   python /path/to/plain-analog-tools/bootstrap.py install --profile minimal
+   python /path/to/plain-analog-tools/bootstrap.py list-toolboxes
+   python /path/to/plain-analog-tools/bootstrap.py install --profile core
    python /path/to/plain-analog-tools/bootstrap.py doctor --json
    ```
+   - **Lightweight remote-cluster install** (no local open engines or open PDKs): `bootstrap.py install --toolbox plain-core,remote-eda --pdk none`.
+   - **Full desktop install or incremental expansion**: pass `--profile full` (adds desktop `viewers`—including TOA Viewer `viewer-v0.1.4`, RNL Viewer, and Laylark Viewer—plus `sky130A`/`gf180mcuD`), or add viewers later via `bootstrap.py upgrade --toolbox viewers`.
+   - **Release bundle tiers**: choose `lite` (lightweight online bootstrapper), `-core` (headless offline bundle with all 8 open PDKs and zero desktop viewers), or `-full` (complete offline desktop bundle including all three viewers).
 2. **Verify this repository**:
    ```sh
    python scripts/check_project.py

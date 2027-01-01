@@ -8,25 +8,34 @@ PlainAnalog links independent open formats rather than a monolithic binary datab
 
 | Layer | Format / Tool | Role |
 | --- | --- | --- |
-| Library & Provenance | [**TOA 0.3**](https://true-openaccess.github.io/toa/) (`toa 0.3.1` + 9 type tools · [`true-openaccess/toa`](https://github.com/true-openaccess/toa)) | Content-addressed objects (`ifc`, `ckt`, `tbn`, `tpl`, `evd`, `adp`, `doc`, `lib`, `lay`) and reproducible handoffs (`toa-run.json`) |
-| Schematic Annotation | [**RNL 0.4**](https://rich-netlist.github.io/rnl/) (`rnl 0.7.0` · [`rich-netlist/rnl`](https://github.com/rich-netlist/rnl)) | Schematic symbols, `@AS` circuit semantics, placement, and routing stored inside SPICE/Spectre netlist comments |
-| Layout Generation | [**Laylark 0.2**](https://layout-lark.github.io/laylark/) (`laylark 0.2.0` · [`layout-lark/laylark`](https://github.com/layout-lark/laylark)) | Layout authoring tool (`.lyk`): deterministic rational-coordinate generators, GDSII export, design-intent assertions, and headless PNG/SVG rendering |
-| Execution Engines | `ngspice` (47+), `pa-verify` (`0.2.0` — headless DRC/LVS via `klayout.db` & zero-Qt `strmrun` Ruby decks for `sky130A`/`gf180mcuD`, plus 2.5D RC `pex`), [**Seancer**](https://many-question.github.io/seancer/) (`0.2.0` · [`many-question/seancer`](https://github.com/many-question/seancer)), or `custom` | Swappable circuit simulation, headless DRC/LVS verification, and post-layout RC parasitic extraction backends declared in `project.yaml` |
+| Library & Provenance | [**TOA 0.3**](https://true-openaccess.github.io/toa/) (`toa 0.3.4` + 9 type tools · [`true-openaccess/toa`](https://github.com/true-openaccess/toa)) | Content-addressed objects (`ifc`, `ckt`, `tbn`, `tpl`, `evd`, `adp`, `doc`, `lib`, `lay`) and reproducible handoffs (`toa-run.json`) |
+| Schematic Annotation | [**RNL 0.4**](https://rich-netlist.github.io/rnl/) (`rnl 0.7.1` · [`rich-netlist/rnl`](https://github.com/rich-netlist/rnl)) | Schematic symbols, `@AS` circuit semantics, placement, and routing stored inside SPICE/Spectre netlist comments |
+| Layout Generation | [**Laylark 0.2**](https://layout-lark.github.io/laylark/) (`laylark 0.2.4` · [`layout-lark/laylark`](https://github.com/layout-lark/laylark)) | Layout authoring tool (`.lyk`): deterministic rational-coordinate generators, GDSII export, design-intent assertions, and headless PNG/SVG rendering |
+| Execution Engines | `ngspice` (47+), `pa-verify` (`0.2.0` — headless DRC/LVS via `klayout.db` & zero-Qt `strmrun` Ruby decks for `sky130A`/`gf180mcuD`, plus 2.5D RC `pex`), [**Seancer**](https://many-question.github.io/seancer/) (`0.4.2` · [`many-question/seancer`](https://github.com/many-question/seancer)), or `custom` | Swappable circuit simulation, headless DRC/LVS verification, and post-layout RC parasitic extraction backends declared in `project.yaml` |
 
-Install and verify the toolchain with `plain-analog/tools` (`bootstrap.py` emits `plain-analog-doctor/1`; `mock180` installs automatically online with zero overrides):
+Install and verify the toolchain with `plain-analog/tools` (`bootstrap.py` emits `plain-analog-doctor/1`; organized into 5 atomic toolboxes: required `plain-core`, plus optional `open-sim`, `open-pv`, `remote-eda`, and `viewers`). Default `--profile core` (`--profile minimal` remains supported as a compatibility alias) installs headless `plain-core`, `open-sim`, `open-pv`, `remote-eda`, and `mock180` automatically with zero overrides:
 
 ```sh
 # One-command install (Linux/macOS: ./install.sh | Windows PowerShell: .\install.ps1)
 ./install.sh
 
 # Or invoke bootstrap.py explicitly (CI / custom prefix)
+python /path/to/plain-analog-tools/bootstrap.py list-toolboxes
 python /path/to/plain-analog-tools/bootstrap.py verify-manifest --json
 python /path/to/plain-analog-tools/bootstrap.py install \
-  --profile minimal \
+  --profile core \
   --prefix "$PLAIN_ANALOG_HOME" --json
 python /path/to/plain-analog-tools/bootstrap.py doctor --prefix "$PLAIN_ANALOG_HOME" --json
 python scripts/check_project.py --prefix "$PLAIN_ANALOG_HOME"
+
+# Optional modular installs & incremental upgrades
+python /path/to/plain-analog-tools/bootstrap.py install --toolbox plain-core,remote-eda --pdk none
+python /path/to/plain-analog-tools/bootstrap.py install --profile full
+python /path/to/plain-analog-tools/bootstrap.py upgrade --toolbox viewers
 ```
+
+- **Modular profiles & incremental toolboxes**: `--profile core` *(default; alias `--profile minimal`)* is 100% headless with zero GUI binaries; `--profile full` adds desktop `viewers` (`toa-viewer` `viewer-v0.1.4`, `rnl-viewer`, `laylark-viewer`) plus `sky130A` and `gf180mcuD`; use `--toolbox plain-core,remote-eda --pdk none` for lightweight commercial-cluster setups and `bootstrap.py upgrade --toolbox <id>` to expand an existing prefix incrementally.
+- **Release bundle tiers**: `plain-analog/tools` publishes three archive tiers—**`lite`** (lightweight online bootstrapper with SHA-256 verification), **`-core`** (headless air-gapped offline bundle containing all 8 complete open PDKs and zero desktop viewers), and **`-full`** (complete desktop offline bundle adding all three viewers).
 
 Headless physical verification and 2.5D RC extraction run via **`pa-verify`** (`<prefix>/bin/pa-verify`, supporting synthetic PDKs `mock180`–`mock28` and zero-Magic `sky130A`/`gf180mcuD` via bundled zero-Qt `strmrun`; swappable with Calibre or custom runners in `project.yaml`):
 
