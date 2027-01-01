@@ -4476,6 +4476,604 @@ class TestRunFlow(unittest.TestCase):
             self.assertTrue(any(str(asm_dir / "eval-config.placeholder.json") in c for c in ll_calls))
             self.assertTrue(all("--production" not in c for c in ll_calls))
 
+    def test_seancer_open_eda_sim_ngspice_params_and_handoff(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-seancer-ng-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            _make_minimal_repo(root)
+
+            cmd_log = tmp / "seancer_ng_cmds.jsonl"
+            mock_seancer_py = tmp / "mock_seancer_ng.py"
+            _write_lf(
+                mock_seancer_py,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        f"with open({str(cmd_log)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps(args) + '\\n')",
+                        "if 'usage' in args:",
+                        "    print(json.dumps({'ok': True, 'can_submit': True, 'balance': 500.0, 'cap': 1000.0}))",
+                        "elif 'run' in args:",
+                        "    print(json.dumps({'ok': True, 'handle': 'h-ng-1', 'state': 'succeeded', 'verdict': 'none'}))",
+                        "elif 'result' in args:",
+                        "    out_dir = Path(args[args.index('-o') + 1])",
+                        "    out_dir.mkdir(parents=True, exist_ok=True)",
+                        "    (out_dir / 'ngspice.log').write_text('meas gain = 42.1\\n', encoding='utf-8')",
+                        "    print(json.dumps({'ok': True, 'outputs': {}}))",
+                        "else:",
+                        "    print(json.dumps({'ok': True}))",
+                    ]
+                )
+                + "\n",
+            )
+            seancer_shim = _make_shim(tmp / "bin", "seancer", mock_seancer_py)
+
+            mock_toa_py = tmp / "mock_toa_ng.py"
+            _write_lf(
+                mock_toa_py,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        "if '-n' in args:",
+                        "    print(json.dumps({'kind': 'result', 'ok': True, 'dry_run': True}))",
+                        "    sys.exit(0)",
+                        "out_dir = Path(args[args.index('-o') + 1])",
+                        "out_dir.mkdir(parents=True, exist_ok=True)",
+                        "(out_dir / 'tb.sp').write_text('* ngspice tb\\n.end\\n', encoding='utf-8')",
+                        "run_json = {",
+                        "  'top': 'tb.sp',",
+                        "  'files': [{'path': 'tb.sp'}],",
+                        "  'simulator': {'results': 'results', 'format': 'psfascii'},",
+                        "  'conditions': {'models': [{'file': 'm.sp', 'section': 'tt_5'}], 'options': {'temp': 27}}",
+                        "}",
+                        "(out_dir / 'toa-run.json').write_text(json.dumps(run_json), encoding='utf-8')",
+                        "print(json.dumps({'kind': 'result', 'ok': True}))",
+                    ]
+                )
+                + "\n",
+            )
+            toa_shim = _make_shim(tmp / "bin", "toa", mock_toa_py)
+
+            _write_lf(
+                root / "project.yaml",
+                "\n".join(
+                    [
+                        "schema: plain-analog-project/1",
+                        "name: seancer-ng-test",
+                        "title: Seancer Open-EDA ngspice Test",
+                        "toolchain: {toa: '0.3.4', rnl: '0.7.1', laylark: '0.2.4'}",
+                        "pdk: {id: mock180, maturity: placeholder, path: ''}",
+                        "execution:",
+                        "  simulator:",
+                        "    backend: seancer",
+                        f"    command: {seancer_shim.as_posix()}",
+                        "    job_type: sim.ngspice@1",
+                        "    variant: std",
+                        "    corner: none",
+                        "    temp: 85",
+                        "    threads: 4",
+                        "    raw_mode: none",
+                        "    filetype: ascii",
+                        "    vars: {VDD: 1.8, CLOAD: '1p'}",
+                        "    engine: aps",
+                        "    errpreset: conservative",
+                        "    preset: mx",
+                        "    format: psfxl",
+                        "    params: {engine: aps, errpreset: moderate, preset: cx, format: psfascii}",
+                        "  drc: {backend: pa-verify, command: pa-verify}",
+                        "  lvs: {backend: pa-verify, command: pa-verify}",
+                        "  pex: {backend: pa-verify, command: pa-verify}",
+                        "paths: {toa_lib: toa-lib, runs: runs}",
+                    ]
+                )
+                + "\n",
+            )
+
+            # 1. Dry-run previews ngspice sets and strips all Spectre-only params
+            p_dry = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--toa",
+                    str(toa_shim),
+                    "--json",
+                    "sim",
+                    "--tpl",
+                    "tpl_draft-demo",
+                    "--dry-run",
+                    "--run-id",
+                    "ut-ng-dry",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_dry.returncode, 0, p_dry.stdout + p_dry.stderr)
+            dry_out = json.loads(p_dry.stdout)
+            self.assertEqual(dry_out["status"], "dry_run")
+            self.assertFalse(dry_out["lang_switch"])
+            self.assertEqual(dry_out["job_kind"], "sim.ngspice@1")
+            dry_sets = {item["name"]: item["value"] for item in dry_out["sets"]}
+            self.assertEqual(dry_sets["pdk"], "mock180")
+            self.assertEqual(dry_sets["variant"], "std")
+            self.assertEqual(dry_sets["corner"], "none")
+            self.assertEqual(dry_sets["temp"], "85")
+            self.assertEqual(dry_sets["threads"], "4")
+            self.assertEqual(dry_sets["vars"], "VDD=1.8,CLOAD=1p")
+            self.assertEqual(dry_sets["raw_mode"], "none")
+            self.assertEqual(dry_sets["filetype"], "ascii")
+            for forbidden in ("engine", "errpreset", "preset", "format", "pex_top", "pex_include"):
+                self.assertNotIn(forbidden, dry_sets)
+
+            # 2. Default handoff emits seancer-sim-handoff.json with assembled sets (rc=2)
+            p_ho = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--toa",
+                    str(toa_shim),
+                    "--json",
+                    "sim",
+                    "--tpl",
+                    "tpl_draft-demo",
+                    "--run-id",
+                    "ut-ng-ho",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_ho.returncode, 2, p_ho.stdout + p_ho.stderr)
+            ho_out = json.loads(p_ho.stdout)
+            self.assertEqual(ho_out["status"], "handoff")
+            ho_doc = json.loads(Path(ho_out["handoff"]).read_text(encoding="utf-8"))
+            self.assertEqual(ho_doc["job_kind"], "sim.ngspice@1")
+            self.assertEqual([i["name"] for i in ho_doc["inputs"]], ["netlist"])
+            ho_sets = {item["name"]: item["value"] for item in ho_doc["sets"]}
+            self.assertEqual(ho_sets["entry"], "tb.sp")
+            self.assertEqual(ho_sets["corner"], "none")
+            self.assertEqual(ho_sets["raw_mode"], "none")
+            for forbidden in ("engine", "errpreset", "preset", "format"):
+                self.assertNotIn(forbidden, ho_sets)
+
+            # 3. Live --submit invokes `seancer --json run sim.ngspice@1` without Spectre params
+            p_sub = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--toa",
+                    str(toa_shim),
+                    "--json",
+                    "sim",
+                    "--tpl",
+                    "tpl_draft-demo",
+                    "--submit",
+                    "--wait",
+                    "30s",
+                    "--run-id",
+                    "ut-ng-sub",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_sub.returncode, 0, p_sub.stdout + p_sub.stderr)
+            sub_out = json.loads(p_sub.stdout)
+            self.assertEqual(sub_out["status"], "verified")
+            self.assertEqual(sub_out["job_kind"], "sim.ngspice@1")
+            scalls = [json.loads(ln) for ln in cmd_log.read_text(encoding="utf-8").splitlines()]
+            run_cmd = next(c for c in scalls if "sim.ngspice@1" in c)
+            for expected in (
+                "entry=tb.sp",
+                "pdk=mock180",
+                "variant=std",
+                "corner=none",
+                "temp=85",
+                "threads=4",
+                "vars=VDD=1.8,CLOAD=1p",
+                "raw_mode=none",
+                "filetype=ascii",
+            ):
+                self.assertIn(expected, run_cmd)
+            joined = " ".join(run_cmd)
+            for forbidden in ("engine=", "errpreset=", "preset=", "format=", "pex_top=", "pex_include="):
+                self.assertNotIn(forbidden, joined)
+
+            # 4. Unit checks on corner fallback, archive/binary modes, and invalid raw_mode rejection
+            _, fallback_sets = run_flow._build_seancer_sim_spec(
+                job_kind="sim.ngspice@1",
+                sim_cfg={"job_type": "sim.ngspice@1", "raw_mode": "archive", "filetype": "binary"},
+                project={"pdk": {"id": "sky130A"}},
+                run_spec={"conditions": {"models": [{"section": "tt_5"}], "options": {"temp": 27}}},
+                sim_info={"format": "psfascii"},
+                entry_default="tb.sp",
+                netlist_input="bundle",
+            )
+            fb_map = dict(fallback_sets)
+            self.assertEqual(fb_map["corner"], "tt")
+            self.assertEqual(fb_map["temp"], "27")
+            self.assertEqual(fb_map["raw_mode"], "archive")
+            self.assertEqual(fb_map["filetype"], "binary")
+            self.assertNotIn("format", fb_map)
+            self.assertNotIn("engine", fb_map)
+
+            with self.assertRaises(ValueError):
+                run_flow._build_seancer_sim_spec(
+                    job_kind="sim.ngspice@1",
+                    sim_cfg={"job_type": "sim.ngspice@1", "raw_mode": "bogus"},
+                    project={"pdk": {"id": "mock180"}},
+                    run_spec=None,
+                    sim_info=None,
+                    entry_default="tb.sp",
+                    netlist_input="bundle",
+                )
+
+    def test_seancer_open_eda_pa_verify_drc_lvs_pex(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-seancer-pv-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            _make_minimal_repo(root)
+            gds = tmp / "ota.gds"
+            gds.write_bytes(b"GDS")
+            sch = tmp / "ota.sp"
+            _write_lf(sch, ".subckt ota_sch in out\n.ends\n")
+
+            cmd_log = tmp / "seancer_pv_cmds.jsonl"
+            mock_seancer_py = tmp / "mock_seancer_pv.py"
+            _write_lf(
+                mock_seancer_py,
+                "\n".join(
+                    [
+                        "import io, json, os, sys, tarfile",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        f"with open({str(cmd_log)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps(args) + '\\n')",
+                        "if 'usage' in args:",
+                        "    print(json.dumps({'ok': True, 'can_submit': True, 'balance': 500.0, 'cap': 1000.0}))",
+                        "    sys.exit(0)",
+                        "if 'run' in args:",
+                        "    kind = args[args.index('run') + 1]",
+                        "    fail_kind = os.environ.get('MOCK_FAIL_KIND', '')",
+                        "    if fail_kind and fail_kind == kind:",
+                        "        print(json.dumps({'ok': True, 'handle': 'h-fail', 'state': 'succeeded', 'verdict': 'fail'}))",
+                        "        sys.exit(7)",
+                        "    verdict = 'none' if kind == 'layout.pa-verify-pex@1' else 'pass'",
+                        "    print(json.dumps({'ok': True, 'handle': f'h-{kind}', 'state': 'succeeded', 'verdict': verdict}))",
+                        "    sys.exit(0)",
+                        "if 'result' in args:",
+                        "    out_dir = Path(args[args.index('-o') + 1])",
+                        "    out_dir.mkdir(parents=True, exist_ok=True)",
+                        "    handle = args[args.index('result') + 1]",
+                        "    if 'pex' in handle:",
+                        "        (out_dir / 'pex.sp').write_text('* extracted rc\\n.subckt ota_top\\n.ends\\n', encoding='utf-8')",
+                        "        with tarfile.open(out_dir / 'pex.tar.gz', 'w:gz') as tf:",
+                        "            data = b'* tar pex\\n'",
+                        "            ti = tarfile.TarInfo('pex_extra.sp')",
+                        "            ti.size = len(data)",
+                        "            tf.addfile(ti, io.BytesIO(data))",
+                        "        print(json.dumps({'ok': True, 'outputs': {'pex_sp': {'local': 'pex.sp'}, 'pex_archive': {'local': 'pex.tar.gz'}}}))",
+                        "    else:",
+                        "        print(json.dumps({'ok': True, 'outputs': {}}))",
+                        "    sys.exit(0)",
+                        "print(json.dumps({'ok': True}))",
+                    ]
+                )
+                + "\n",
+            )
+            seancer_shim = _make_shim(tmp / "bin", "seancer", mock_seancer_py)
+
+            _write_lf(
+                root / "project.yaml",
+                "\n".join(
+                    [
+                        "schema: plain-analog-project/1",
+                        "name: seancer-pv-test",
+                        "title: Seancer Open-EDA pa-verify Test",
+                        "toolchain: {toa: '0.3.4', rnl: '0.7.1', laylark: '0.2.4'}",
+                        "pdk: {id: sky130A, maturity: release, path: ''}",
+                        "execution:",
+                        "  simulator: {backend: ngspice, command: ngspice}",
+                        "  drc:",
+                        "    backend: seancer",
+                        f"    command: {seancer_shim.as_posix()}",
+                        "    job_type: layout.pa-verify-drc@1",
+                        "    threads: 4",
+                        "    save_rdb: true",
+                        "    rule: calibre.drc",
+                        "    params: {rule: bad_drc, window: '0,0,10,10'}",
+                        "  lvs:",
+                        "    backend: seancer",
+                        f"    command: {seancer_shim.as_posix()}",
+                        "    job_type: layout.pa-verify-lvs@1",
+                        "    threads: 2",
+                        "    save_report: true",
+                        "    save_extracted: false",
+                        "    rule: calibre.lvs",
+                        "    params: {rule: bad_lvs, device_map: false}",
+                        "  pex:",
+                        "    backend: seancer",
+                        f"    command: {seancer_shim.as_posix()}",
+                        "    job_type: layout.pa-verify-pex@1",
+                        "    mode: c",
+                        "    coupling: false",
+                        "    extract: rcc",
+                        "    rule: calibre.pex",
+                        "    netlist_format: calibre",
+                        "    params: {extract: rcc, rule: bad_pex, netlist_format: dspf, device_map: false, schematic_top: bad_sch}",
+                        "paths: {toa_lib: toa-lib, runs: runs}",
+                    ]
+                )
+                + "\n",
+            )
+
+            # 1. DRC + LVS handoff verifies pa-verify sets and strips Calibre-only params
+            p_both_ho = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--json",
+                    "verify",
+                    "--kind",
+                    "both",
+                    "--gds",
+                    str(gds),
+                    "--schematic",
+                    str(sch),
+                    "--top",
+                    "ota_top",
+                    "--subckt",
+                    "ota_sch",
+                    "--no-server-device-map",
+                    "--run-id",
+                    "ut-pv-both-ho",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_both_ho.returncode, 2, p_both_ho.stdout + p_both_ho.stderr)
+            both_ho = json.loads(p_both_ho.stdout)
+            self.assertEqual(both_ho["status"], "handoff")
+
+            drc_sets = {s["name"]: s["value"] for s in both_ho["drc"]["sets"]}
+            self.assertEqual(both_ho["drc"]["job_kind"], "layout.pa-verify-drc@1")
+            self.assertEqual(drc_sets, {"pdk": "sky130A", "top": "ota_top", "threads": "4", "save_rdb": "true"})
+
+            lvs_sets = {s["name"]: s["value"] for s in both_ho["lvs"]["sets"]}
+            self.assertEqual(both_ho["lvs"]["job_kind"], "layout.pa-verify-lvs@1")
+            self.assertEqual(
+                lvs_sets,
+                {
+                    "pdk": "sky130A",
+                    "top": "ota_top",
+                    "schematic_top": "ota_sch",
+                    "threads": "2",
+                    "save_report": "true",
+                    "save_extracted": "false",
+                },
+            )
+            self.assertNotIn("rule", lvs_sets)
+            self.assertNotIn("device_map", lvs_sets)
+
+            # 2. DRC violation returns exit code 7 + state=succeeded + verdict=fail -> failed stage
+            with mock.patch.dict(os.environ, {"MOCK_FAIL_KIND": "layout.pa-verify-drc@1"}, clear=False):
+                p_drc_fail = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(SCRIPTS_DIR / "run_flow.py"),
+                        "--root",
+                        str(root),
+                        "--json",
+                        "verify",
+                        "--kind",
+                        "drc",
+                        "--gds",
+                        str(gds),
+                        "--top",
+                        "ota_top",
+                        "--submit",
+                        "--run-id",
+                        "ut-pv-drc-fail",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+            self.assertEqual(p_drc_fail.returncode, 1, p_drc_fail.stdout + p_drc_fail.stderr)
+            drc_fail = json.loads(p_drc_fail.stdout)
+            self.assertEqual(drc_fail["status"], "failed")
+            self.assertEqual(drc_fail["drc"]["returncode"], 7)
+            self.assertEqual(drc_fail["drc"]["verdict"], "fail")
+            self.assertEqual(drc_fail["drc"]["job_status"], "succeeded")
+
+            # 3. LVS mismatch returns exit code 7 + verdict=fail -> lvs_verdict=mismatch
+            with mock.patch.dict(os.environ, {"MOCK_FAIL_KIND": "layout.pa-verify-lvs@1"}, clear=False):
+                p_lvs_fail = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(SCRIPTS_DIR / "run_flow.py"),
+                        "--root",
+                        str(root),
+                        "--json",
+                        "verify",
+                        "--kind",
+                        "lvs",
+                        "--gds",
+                        str(gds),
+                        "--schematic",
+                        str(sch),
+                        "--top",
+                        "ota_top",
+                        "--subckt",
+                        "ota_sch",
+                        "--no-server-device-map",
+                        "--submit",
+                        "--run-id",
+                        "ut-pv-lvs-fail",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+            self.assertEqual(p_lvs_fail.returncode, 1, p_lvs_fail.stdout + p_lvs_fail.stderr)
+            lvs_fail = json.loads(p_lvs_fail.stdout)
+            self.assertEqual(lvs_fail["status"], "failed")
+            self.assertEqual(lvs_fail["lvs_verdict"], "mismatch")
+            self.assertEqual(lvs_fail["lvs"]["returncode"], 7)
+
+            # 4. PEX handoff WITHOUT --schematic/--ckt works, maps config mode=c & coupling=false, strips Calibre keys
+            p_pex_ho = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--json",
+                    "verify",
+                    "--kind",
+                    "pex",
+                    "--gds",
+                    str(gds),
+                    "--top",
+                    "ota_top",
+                    "--run-id",
+                    "ut-pv-pex-ho",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_pex_ho.returncode, 2, p_pex_ho.stdout + p_pex_ho.stderr)
+            pex_ho = json.loads(p_pex_ho.stdout)
+            self.assertEqual(pex_ho["status"], "handoff")
+            self.assertEqual(pex_ho["pex"]["job_kind"], "layout.pa-verify-pex@1")
+            self.assertEqual(pex_ho["pex"]["mode"], "batch")
+            self.assertEqual(pex_ho["pex"]["pex_mode"], "c")
+            self.assertFalse(pex_ho["pex"]["coupling"])
+            self.assertIsNone(pex_ho["pex"]["extract"])
+            self.assertEqual([i["name"] for i in pex_ho["pex"]["inputs"]], ["layout"])
+            pex_ho_sets = {s["name"]: s["value"] for s in pex_ho["pex"]["sets"]}
+            self.assertEqual(pex_ho_sets, {"pdk": "sky130A", "top": "ota_top", "mode": "c", "coupling": "false"})
+
+            # 5. PEX --submit WITHOUT --schematic/--ckt with CLI --pex-mode rc & --pex-no-coupling
+            cmd_log.unlink(missing_ok=True)
+            p_pex_sub = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--json",
+                    "verify",
+                    "--kind",
+                    "pex",
+                    "--gds",
+                    str(gds),
+                    "--top",
+                    "ota_top",
+                    "--pex-mode",
+                    "rc",
+                    "--pex-no-coupling",
+                    "--submit",
+                    "--run-id",
+                    "ut-pv-pex-sub",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_pex_sub.returncode, 0, p_pex_sub.stdout + p_pex_sub.stderr)
+            pex_sub = json.loads(p_pex_sub.stdout)
+            self.assertEqual(pex_sub["status"], "verified")
+            self.assertEqual(pex_sub["pex"]["verdict"], "none")
+            self.assertTrue(Path(pex_sub["pex_sp"]).is_file())
+            self.assertIn("pex_extra.sp", pex_sub["pex"]["extracted_pex"])
+
+            scalls = [json.loads(ln) for ln in cmd_log.read_text(encoding="utf-8").splitlines()]
+            pex_run = next(c for c in scalls if "layout.pa-verify-pex@1" in c)
+            self.assertIn("--mode", pex_run)
+            self.assertEqual(pex_run[pex_run.index("--mode") + 1], "batch")
+            self.assertIn("pdk=sky130A", pex_run)
+            self.assertIn("top=ota_top", pex_run)
+            self.assertIn("mode=rc", pex_run)
+            self.assertIn("coupling=false", pex_run)
+            joined_pex = " ".join(pex_run)
+            self.assertNotIn("schematic=", joined_pex)
+            for forbidden in ("extract=", "rule=", "netlist_format=", "device_map=", "schematic_top="):
+                self.assertNotIn(forbidden, joined_pex)
+
+            # 6. PEX --dry-run --submit WITH optional --schematic forwards both layout & schematic inputs
+            p_pex_dry = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--json",
+                    "verify",
+                    "--kind",
+                    "pex",
+                    "--gds",
+                    str(gds),
+                    "--schematic",
+                    str(sch),
+                    "--top",
+                    "ota_top",
+                    "--submit",
+                    "--dry-run",
+                    "--run-id",
+                    "ut-pv-pex-dry",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_pex_dry.returncode, 0, p_pex_dry.stdout + p_pex_dry.stderr)
+            pex_dry = json.loads(p_pex_dry.stdout)
+            self.assertEqual([i["name"] for i in pex_dry["pex"]["inputs"]], ["layout", "schematic"])
+            self.assertNotIn("schematic_top", {s["name"] for s in pex_dry["pex"]["sets"]})
+
+            # 7. --pex-mode rcc is rejected cleanly on layout.pa-verify-pex@1
+            p_bad_mode = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--json",
+                    "verify",
+                    "--kind",
+                    "pex",
+                    "--gds",
+                    str(gds),
+                    "--top",
+                    "ota_top",
+                    "--pex-mode",
+                    "rcc",
+                    "--run-id",
+                    "ut-pv-pex-bad",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_bad_mode.returncode, 1)
+            bad_out = json.loads(p_bad_mode.stdout)
+            self.assertIn("expected 'c' or 'rc'", bad_out["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

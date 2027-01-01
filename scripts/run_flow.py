@@ -1732,6 +1732,494 @@ def _resolve_calibre_pex_extract(
     return default
 
 
+_SPECTRE_ONLY_SIM_PARAMS = frozenset(
+    {"engine", "errpreset", "preset", "format", "pex_top", "pex_include"}
+)
+_CALIBRE_ONLY_DRC_PARAMS = frozenset({"rule", "window"})
+_CALIBRE_ONLY_LVS_PARAMS = frozenset({"rule", "device_map"})
+_CALIBRE_ONLY_PEX_PARAMS = frozenset(
+    {"extract", "rule", "netlist_format", "device_map", "schematic_top"}
+)
+
+
+def _is_seancer_ngspice_kind(job_kind: str) -> bool:
+    return "ngspice" in str(job_kind or "").strip().lower()
+
+
+def _is_seancer_spectre_kind(job_kind: str) -> bool:
+    return "spectre" in str(job_kind or "").strip().lower()
+
+
+def _is_seancer_pa_verify_kind(job_kind: str) -> bool:
+    return "pa-verify" in str(job_kind or "").strip().lower()
+
+
+def _format_seancer_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    return str(val).strip()
+
+
+def _parse_seancer_bool(raw: Any, field: str) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    low = str(raw).strip().lower()
+    if low in ("true", "1", "yes", "on"):
+        return True
+    if low in ("false", "0", "no", "off"):
+        return False
+    raise ValueError(f"Unsupported boolean value for {field}: {raw!r} (expected true or false).")
+
+
+def _format_seancer_vars(raw: Any) -> str:
+    if isinstance(raw, dict):
+        parts = [
+            f"{str(k).strip()}={_format_seancer_value(v)}"
+            for k, v in raw.items()
+            if str(k).strip() and v is not None
+        ]
+        return ",".join(parts)
+    if isinstance(raw, (list, tuple)):
+        parts = [_format_seancer_value(item) for item in raw if item is not None and _format_seancer_value(item)]
+        return ",".join(parts)
+    return _format_seancer_value(raw)
+
+
+def _build_seancer_sim_spec(
+    *,
+    job_kind: str,
+    sim_cfg: dict[str, Any],
+    project: dict[str, Any],
+    run_spec: dict[str, Any] | None,
+    sim_info: dict[str, Any] | None,
+    entry_default: str | None,
+    netlist_input: str | None,
+    pex_ref: str | None = None,
+    pex_top: str | None = None,
+    pex_include: str | None = None,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Assemble Seancer `--in` and `--set` pairs for sim.ngspice@1 or sim.spectre@1."""
+    raw_extra = sim_cfg.get("params") if isinstance(sim_cfg.get("params"), dict) else {}
+    remote_pdk = str(sim_cfg.get("pdk") or (project.get("pdk") or {}).get("id") or "").strip()
+    corner_map = (project.get("pdk") or {}).get("corner_map")
+    cond = (run_spec or {}).get("conditions") or {}
+    models = cond.get("models") or []
+    opts = cond.get("options") or {}
+    info_dict = sim_info if isinstance(sim_info, dict) else {}
+
+    inputs: list[tuple[str, str]] = []
+    if netlist_input:
+        inputs.append(("netlist", str(netlist_input)))
+
+    if _is_seancer_ngspice_kind(job_kind):
+        extra = {
+            str(k).strip(): v
+            for k, v in raw_extra.items()
+            if str(k).strip() and str(k).strip().lower() not in _SPECTRE_ONLY_SIM_PARAMS
+        }
+        extra_low = {k.lower(): v for k, v in extra.items()}
+        sets: list[tuple[str, str]] = []
+        seen: set[str] = set()
+
+        def _add(key: str, val: Any) -> None:
+            if val is None:
+                return
+            sval = _format_seancer_value(val)
+            if not sval:
+                return
+            klow = key.lower()
+            if klow in seen:
+                return
+            seen.add(klow)
+            sets.append((key, sval))
+
+        entry_val = extra_low.get("entry") if "entry" in extra_low else (sim_cfg.get("entry") or entry_default)
+        _add("entry", entry_val)
+
+        pdk_val = extra_low.get("pdk") if "pdk" in extra_low else remote_pdk
+        _add("pdk", pdk_val)
+
+        variant_val = extra_low.get("variant") if "variant" in extra_low else sim_cfg.get("variant")
+        _add("variant", variant_val)
+
+        if "corner" in extra_low and extra_low["corner"] is not None and str(extra_low["corner"]).strip():
+            _add("corner", str(extra_low["corner"]).strip())
+        elif sim_cfg.get("corner") is not None and str(sim_cfg.get("corner")).strip():
+            _add("corner", _normalize_seancer_corner(str(sim_cfg["corner"]), corner_map))
+        elif models and isinstance(models[0], dict) and models[0].get("section"):
+            _add("corner", _normalize_seancer_corner(str(models[0]["section"]), corner_map))
+
+        if "temp" in extra_low and extra_low["temp"] is not None:
+            _add("temp", extra_low["temp"])
+        elif sim_cfg.get("temp") is not None:
+            _add("temp", sim_cfg["temp"])
+        elif "temp" in opts and opts["temp"] is not None:
+            _add("temp", opts["temp"])
+
+        threads_val = extra_low.get("threads") if "threads" in extra_low else sim_cfg.get("threads")
+        _add("threads", threads_val)
+
+        vars_raw = extra_low.get("vars") if "vars" in extra_low else sim_cfg.get("vars")
+        if vars_raw is not None:
+            vars_str = _format_seancer_vars(vars_raw)
+            if vars_str:
+                _add("vars", vars_str)
+
+        raw_mode_raw = extra_low.get("raw_mode") if "raw_mode" in extra_low else sim_cfg.get("raw_mode")
+        if raw_mode_raw is not None and str(raw_mode_raw).strip():
+            raw_mode = str(raw_mode_raw).strip().lower()
+            if raw_mode not in ("archive", "dir", "none"):
+                raise ValueError(
+                    f"Unsupported sim.ngspice@1 raw_mode: {raw_mode!r} (expected 'archive', 'dir', or 'none')."
+                )
+            _add("raw_mode", raw_mode)
+
+        filetype_raw = extra_low.get("filetype") if "filetype" in extra_low else sim_cfg.get("filetype")
+        if filetype_raw is not None and str(filetype_raw).strip():
+            filetype = str(filetype_raw).strip().lower()
+            if filetype not in ("binary", "ascii"):
+                raise ValueError(
+                    f"Unsupported sim.ngspice@1 filetype: {filetype!r} (expected 'binary' or 'ascii')."
+                )
+            _add("filetype", filetype)
+
+        for k, v in extra.items():
+            if k.lower() not in seen and v is not None:
+                _add(k, v)
+        return inputs, sets
+
+    # Spectre and other legacy Seancer simulation kinds (100% backwards-compatible)
+    if pex_ref:
+        inputs.append(("pex_archive", str(pex_ref)))
+    extra_params = {str(k): v for k, v in raw_extra.items()}
+    sets = []
+    if entry_default and "entry" not in extra_params:
+        sets.append(("entry", str(entry_default)))
+    if remote_pdk and "pdk" not in extra_params:
+        sets.append(("pdk", remote_pdk))
+    if "corner" not in extra_params:
+        if sim_cfg.get("corner") is not None and str(sim_cfg.get("corner")).strip():
+            sets.append(("corner", _normalize_seancer_corner(str(sim_cfg["corner"]), corner_map)))
+        elif models and isinstance(models[0], dict) and models[0].get("section"):
+            sets.append(("corner", _normalize_seancer_corner(str(models[0]["section"]), corner_map)))
+    if "temp" not in extra_params:
+        if sim_cfg.get("temp") is not None:
+            sets.append(("temp", _format_seancer_value(sim_cfg["temp"])))
+        elif "temp" in opts and opts["temp"] is not None:
+            sets.append(("temp", _format_seancer_value(opts["temp"])))
+    if _is_seancer_spectre_kind(job_kind):
+        if "format" not in extra_params:
+            sim_fmt = str(sim_cfg.get("format") or info_dict.get("format") or "psfascii").strip()
+            sets.append(("format", sim_fmt))
+        if "engine" not in extra_params:
+            sim_eng = str(sim_cfg.get("engine") or "aps").strip()
+            sets.append(("engine", sim_eng))
+    if pex_top and "pex_top" not in extra_params:
+        sets.append(("pex_top", str(pex_top).strip()))
+    if pex_include and "pex_include" not in extra_params:
+        sets.append(("pex_include", str(pex_include).strip()))
+    for k, v in extra_params.items():
+        if v is not None:
+            sets.append((str(k), _format_seancer_value(v)))
+    return inputs, sets
+
+
+def _build_seancer_drc_spec(
+    *,
+    job_kind: str,
+    drc_cfg: dict[str, Any],
+    project: dict[str, Any],
+    layout_input: str,
+    top: str | None,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Assemble Seancer `--in` and `--set` pairs for layout.pa-verify-drc@1 or layout.calibre-drc@1."""
+    inputs: list[tuple[str, str]] = [("layout", layout_input)]
+    remote_pdk = str(drc_cfg.get("pdk") or (project.get("pdk") or {}).get("id") or "").strip()
+    raw_extra = drc_cfg.get("params") if isinstance(drc_cfg.get("params"), dict) else {}
+
+    if _is_seancer_pa_verify_kind(job_kind):
+        extra = {
+            str(k).strip(): v
+            for k, v in raw_extra.items()
+            if str(k).strip() and str(k).strip().lower() not in _CALIBRE_ONLY_DRC_PARAMS
+        }
+        extra_low = {k.lower(): v for k, v in extra.items()}
+        sets: list[tuple[str, str]] = []
+        seen: set[str] = set()
+
+        def _add(key: str, val: Any) -> None:
+            if val is None:
+                return
+            sval = _format_seancer_value(val)
+            if not sval:
+                return
+            klow = key.lower()
+            if klow in seen:
+                return
+            seen.add(klow)
+            sets.append((key, sval))
+
+        _add("pdk", extra_low.get("pdk") if "pdk" in extra_low else remote_pdk)
+        _add("top", top or (extra_low.get("top") if "top" in extra_low else drc_cfg.get("top")))
+        _add("threads", extra_low.get("threads") if "threads" in extra_low else drc_cfg.get("threads"))
+
+        save_rdb_raw = extra_low.get("save_rdb") if "save_rdb" in extra_low else drc_cfg.get("save_rdb")
+        if save_rdb_raw is not None:
+            _add("save_rdb", _parse_seancer_bool(save_rdb_raw, "save_rdb"))
+
+        for k, v in extra.items():
+            if k.lower() not in seen and v is not None:
+                _add(k, v)
+        return inputs, sets
+
+    extra_params = {str(k): v for k, v in raw_extra.items()}
+    sets = []
+    if remote_pdk and "pdk" not in extra_params:
+        sets.append(("pdk", remote_pdk))
+    if drc_cfg.get("rule") and "rule" not in extra_params:
+        sets.append(("rule", str(drc_cfg["rule"])))
+    if top and "top" not in extra_params:
+        sets.append(("top", str(top)))
+    for k, v in extra_params.items():
+        if v is not None:
+            sets.append((str(k), _format_seancer_value(v)))
+    return inputs, sets
+
+
+def _build_seancer_lvs_spec(
+    *,
+    job_kind: str,
+    lvs_cfg: dict[str, Any],
+    project: dict[str, Any],
+    layout_input: str,
+    schematic_input: str,
+    top: str | None,
+    subckt_name: str | None,
+    no_server_device_map: bool,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Assemble Seancer `--in` and `--set` pairs for layout.pa-verify-lvs@1 or layout.calibre-lvs@1."""
+    inputs: list[tuple[str, str]] = [("layout", layout_input), ("schematic", schematic_input)]
+    remote_pdk = str(lvs_cfg.get("pdk") or (project.get("pdk") or {}).get("id") or "").strip()
+    raw_extra = lvs_cfg.get("params") if isinstance(lvs_cfg.get("params"), dict) else {}
+
+    if _is_seancer_pa_verify_kind(job_kind):
+        extra = {
+            str(k).strip(): v
+            for k, v in raw_extra.items()
+            if str(k).strip() and str(k).strip().lower() not in _CALIBRE_ONLY_LVS_PARAMS
+        }
+        extra_low = {k.lower(): v for k, v in extra.items()}
+        sets: list[tuple[str, str]] = []
+        seen: set[str] = set()
+
+        def _add(key: str, val: Any) -> None:
+            if val is None:
+                return
+            sval = _format_seancer_value(val)
+            if not sval:
+                return
+            klow = key.lower()
+            if klow in seen:
+                return
+            seen.add(klow)
+            sets.append((key, sval))
+
+        _add("pdk", extra_low.get("pdk") if "pdk" in extra_low else remote_pdk)
+        eff_top = top or (extra_low.get("top") if "top" in extra_low else lvs_cfg.get("top"))
+        _add("top", eff_top)
+
+        if "schematic_top" in extra_low and extra_low["schematic_top"] is not None:
+            _add("schematic_top", extra_low["schematic_top"])
+        elif lvs_cfg.get("schematic_top") is not None:
+            _add("schematic_top", lvs_cfg["schematic_top"])
+        elif subckt_name and subckt_name != eff_top:
+            _add("schematic_top", subckt_name)
+
+        _add("threads", extra_low.get("threads") if "threads" in extra_low else lvs_cfg.get("threads"))
+
+        save_rep_raw = extra_low.get("save_report") if "save_report" in extra_low else lvs_cfg.get("save_report")
+        if save_rep_raw is not None:
+            _add("save_report", _parse_seancer_bool(save_rep_raw, "save_report"))
+
+        save_ext_raw = extra_low.get("save_extracted") if "save_extracted" in extra_low else lvs_cfg.get("save_extracted")
+        if save_ext_raw is not None:
+            _add("save_extracted", _parse_seancer_bool(save_ext_raw, "save_extracted"))
+
+        for k, v in extra.items():
+            if k.lower() not in seen and v is not None:
+                _add(k, v)
+        return inputs, sets
+
+    extra_params = {str(k): v for k, v in raw_extra.items()}
+    sets = []
+    if remote_pdk and "pdk" not in extra_params:
+        sets.append(("pdk", remote_pdk))
+    if lvs_cfg.get("rule") and "rule" not in extra_params:
+        sets.append(("rule", str(lvs_cfg["rule"])))
+    if top and "top" not in extra_params:
+        sets.append(("top", str(top)))
+    if subckt_name and subckt_name != top and "schematic_top" not in extra_params:
+        sets.append(("schematic_top", subckt_name))
+    if no_server_device_map and "device_map" not in extra_params:
+        sets.append(("device_map", "false"))
+    for k, v in extra_params.items():
+        if v is not None:
+            sets.append((str(k), _format_seancer_value(v)))
+    return inputs, sets
+
+
+def _build_seancer_pex_spec(
+    *,
+    job_kind: str,
+    pex_cfg: dict[str, Any],
+    project: dict[str, Any],
+    pdk_dir: Path | None,
+    layout_input: str,
+    schematic_input: str | None,
+    top: str | None,
+    subckt_name: str | None,
+    cli_extract: str | None,
+    cli_pex_mode: str | None,
+    cli_no_coupling: bool,
+    no_server_device_map: bool,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]], dict[str, Any]]:
+    """Assemble Seancer `--in`, `--set`, and metadata for layout.pa-verify-pex@1 or layout.calibre-pex@1."""
+    remote_pdk = str(pex_cfg.get("pdk") or (project.get("pdk") or {}).get("id") or "").strip()
+    raw_extra = pex_cfg.get("params") if isinstance(pex_cfg.get("params"), dict) else {}
+
+    if _is_seancer_pa_verify_kind(job_kind):
+        extra = {
+            str(k).strip(): v
+            for k, v in raw_extra.items()
+            if str(k).strip() and str(k).strip().lower() not in _CALIBRE_ONLY_PEX_PARAMS
+        }
+        extra_low = {k.lower(): v for k, v in extra.items()}
+
+        # Separate Seancer scheduling mode (--mode batch|call) from extraction mode (--set mode=c|rc)
+        raw_sched = pex_cfg.get("schedule_mode")
+        cfg_mode_raw = str(pex_cfg.get("mode") or "").strip().lower()
+        if raw_sched is not None and str(raw_sched).strip():
+            sched_mode = str(raw_sched).strip().lower()
+        elif cfg_mode_raw in ("batch", "call"):
+            sched_mode = cfg_mode_raw
+        elif cfg_mode_raw in ("", "c", "rc"):
+            sched_mode = "batch"
+        else:
+            raise ValueError(
+                f"Unsupported Seancer PEX scheduling mode: {cfg_mode_raw!r} (expected 'batch' or 'call')."
+            )
+        if sched_mode not in ("batch", "call"):
+            raise ValueError(
+                f"Unsupported Seancer PEX scheduling mode: {sched_mode!r} (expected 'batch' or 'call')."
+            )
+
+        # Resolve extraction mode (c|rc, default rc): CLI --pex-mode > params.mode > pex_mode > mode(c|rc) > rc
+        if cli_pex_mode is not None and str(cli_pex_mode).strip():
+            pex_mode_val = str(cli_pex_mode).strip().lower()
+        elif "mode" in extra_low and extra_low["mode"] is not None and str(extra_low["mode"]).strip():
+            pex_mode_val = str(extra_low["mode"]).strip().lower()
+        elif pex_cfg.get("pex_mode") is not None and str(pex_cfg.get("pex_mode")).strip():
+            pex_mode_val = str(pex_cfg["pex_mode"]).strip().lower()
+        elif cfg_mode_raw in ("c", "rc"):
+            pex_mode_val = cfg_mode_raw
+        else:
+            pex_mode_val = "rc"
+        if pex_mode_val not in ("c", "rc"):
+            raise ValueError(
+                f"Unsupported layout.pa-verify-pex@1 mode: {pex_mode_val!r} (expected 'c' or 'rc')."
+            )
+
+        # Resolve coupling (true|false, default true): CLI --pex-no-coupling > params.coupling > config
+        if cli_no_coupling:
+            coupling_bool = False
+        elif "coupling" in extra_low and extra_low["coupling"] is not None:
+            coupling_bool = _parse_seancer_bool(extra_low["coupling"], "coupling")
+        elif pex_cfg.get("coupling") is not None:
+            coupling_bool = _parse_seancer_bool(pex_cfg["coupling"], "coupling")
+        elif pex_cfg.get("no_coupling") is not None:
+            coupling_bool = not _parse_seancer_bool(pex_cfg["no_coupling"], "no_coupling")
+        else:
+            coupling_bool = True
+
+        inputs: list[tuple[str, str]] = [("layout", layout_input)]
+        if schematic_input:
+            inputs.append(("schematic", schematic_input))
+
+        sets: list[tuple[str, str]] = []
+        seen: set[str] = set()
+
+        def _add(key: str, val: Any) -> None:
+            if val is None:
+                return
+            sval = _format_seancer_value(val)
+            if not sval:
+                return
+            klow = key.lower()
+            if klow in seen:
+                return
+            seen.add(klow)
+            sets.append((key, sval))
+
+        _add("pdk", extra_low.get("pdk") if "pdk" in extra_low else remote_pdk)
+        eff_top = top or subckt_name or (extra_low.get("top") if "top" in extra_low else pex_cfg.get("top"))
+        _add("top", eff_top)
+        _add("mode", pex_mode_val)
+        _add("coupling", coupling_bool)
+
+        for k, v in extra.items():
+            if k.lower() not in seen and v is not None:
+                _add(k, v)
+
+        return (
+            inputs,
+            sets,
+            {
+                "sched_mode": sched_mode,
+                "pex_mode": pex_mode_val,
+                "coupling": coupling_bool,
+                "extract": None,
+            },
+        )
+
+    # Calibre PEX and other legacy Seancer PEX kinds (100% backwards-compatible)
+    sched_mode = str(pex_cfg.get("mode") or "batch").strip().lower()
+    if sched_mode not in ("batch", "call"):
+        raise ValueError(
+            f"Unsupported Seancer PEX scheduling mode: {sched_mode!r} (expected 'batch' or 'call')."
+        )
+    pex_extract = _resolve_calibre_pex_extract(pdk_dir, pex_cfg, cli_extract, cli_pex_mode)
+    extra_params = {str(k): v for k, v in raw_extra.items()}
+    inputs = [("layout", layout_input)]
+    if schematic_input:
+        inputs.append(("schematic", schematic_input))
+    sets = []
+    if remote_pdk and "pdk" not in extra_params:
+        sets.append(("pdk", remote_pdk))
+    if pex_cfg.get("rule") and "rule" not in extra_params:
+        sets.append(("rule", str(pex_cfg["rule"])))
+    if pex_extract and "extract" not in extra_params:
+        sets.append(("extract", pex_extract))
+    if top and "top" not in extra_params:
+        sets.append(("top", str(top)))
+    if subckt_name and subckt_name != top and "schematic_top" not in extra_params:
+        sets.append(("schematic_top", subckt_name))
+    if no_server_device_map and "device_map" not in extra_params:
+        sets.append(("device_map", "false"))
+    for k, v in extra_params.items():
+        if v is not None:
+            sets.append((str(k), _format_seancer_value(v)))
+    return (
+        inputs,
+        sets,
+        {
+            "sched_mode": sched_mode,
+            "pex_mode": None,
+            "coupling": None,
+            "extract": pex_extract,
+        },
+    )
+
+
 def _preflight_seancer_usage(
     seancer_bin: str,
     cfg: dict[str, Any],
@@ -1869,6 +2357,14 @@ def _extract_seancer_output_metadata(info: dict[str, Any], fetch_dir: Path | Non
         if parsed_ps is not None:
             info["pex_summary"] = parsed_ps
 
+    pex_sp_path: Path | None = None
+    for sp_key in ("pex_sp", "pex_netlist", "netlist", "pex"):
+        pex_sp_path = _resolve_local(sp_key, "pex.sp")
+        if pex_sp_path is not None:
+            break
+    if pex_sp_path is not None:
+        info["pex_sp"] = str(pex_sp_path)
+
     return pex_server_only
 
 
@@ -1933,7 +2429,15 @@ def _submit_seancer_job(
     if dry_run:
         return (
             "dry_run",
-            {"status": "dry_run", "ok": True, "backend": "seancer", "job_kind": job_kind, "cmd": cmd},
+            {
+                "status": "dry_run",
+                "ok": True,
+                "backend": "seancer",
+                "job_kind": job_kind,
+                "inputs": [{"name": k, "value": v} for k, v in inputs],
+                "sets": [{"name": k, "value": v} for k, v in sets],
+                "cmd": cmd,
+            },
             sub_steps,
         )
 
@@ -2040,6 +2544,8 @@ def _submit_seancer_job(
         if not pex_server_only and pex_tar.is_file():
             info["extracted_pex"] = _safe_extract_tar_gz(pex_tar, fetch_dir)
             info["extracted_pex_dir"] = str(fetch_dir)
+            if "pex_sp" not in info and (fetch_dir / "pex.sp").is_file():
+                info["pex_sp"] = str((fetch_dir / "pex.sp").resolve())
     else:
         _extract_seancer_output_metadata(info, None)
 
@@ -2311,6 +2817,23 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
         summary["warnings"] = sim_warnings
 
     if args.dry_run:
+        if backend == "seancer":
+            job_kind = str(sim_cfg.get("job_type") or "sim.spectre@1")
+            preview_inputs, preview_sets = _build_seancer_sim_spec(
+                job_kind=job_kind,
+                sim_cfg=sim_cfg,
+                project=project,
+                run_spec=None,
+                sim_info=None,
+                entry_default=None,
+                netlist_input="<assembled>",
+                pex_ref=pex_ref,
+                pex_top=getattr(args, "pex_top", None),
+                pex_include=getattr(args, "pex_include", None),
+            )
+            summary["job_kind"] = job_kind
+            summary["inputs"] = [{"name": k, "value": v} for k, v in preview_inputs]
+            summary["sets"] = [{"name": k, "value": v} for k, v in preview_sets]
         return summary
 
     run_json_path = sim_dir / "toa-run.json"
@@ -2361,7 +2884,6 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
         if not seancer_bin:
             raise RuntimeError("seancer binary not found on PATH or --prefix / PLAIN_ANALOG_HOME.")
         job_kind = str(sim_cfg.get("job_type") or "sim.spectre@1")
-        remote_pdk = str(sim_cfg.get("pdk") or (project.get("pdk") or {}).get("id") or "").strip()
         bundle_dir = run_dir / "seancer_bundle"
         bundle_info = _stage_seancer_sim_bundle(sim_dir, run_spec, bundle_dir)
         steps.append(
@@ -2373,36 +2895,18 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
                 "commented_model_includes": len(bundle_info["commented_model_includes"]),
             }
         )
-        sets: list[tuple[str, str]] = []
-        if bundle_info.get("entry"):
-            sets.append(("entry", str(bundle_info["entry"])))
-        if remote_pdk:
-            sets.append(("pdk", remote_pdk))
-        extra_params = sim_cfg.get("params") if isinstance(sim_cfg.get("params"), dict) else {}
-        corner_map = (project.get("pdk") or {}).get("corner_map")
-        cond = run_spec.get("conditions") or {}
-        models = cond.get("models") or []
-        if models and isinstance(models[0], dict) and models[0].get("section") and "corner" not in extra_params:
-            sets.append(("corner", _normalize_seancer_corner(str(models[0]["section"]), corner_map)))
-        opts = cond.get("options") or {}
-        if "temp" in opts and "temp" not in extra_params:
-            sets.append(("temp", str(opts["temp"])))
-        if "spectre" in job_kind.lower():
-            if "format" not in extra_params:
-                sim_fmt = str(sim_cfg.get("format") or sim_info.get("format") or "psfascii").strip()
-                sets.append(("format", sim_fmt))
-            if "engine" not in extra_params:
-                sim_eng = str(sim_cfg.get("engine") or "aps").strip()
-                sets.append(("engine", sim_eng))
-        if getattr(args, "pex_top", None) and "pex_top" not in extra_params:
-            sets.append(("pex_top", str(args.pex_top).strip()))
-        if getattr(args, "pex_include", None) and "pex_include" not in extra_params:
-            sets.append(("pex_include", str(args.pex_include).strip()))
-        for k, v in extra_params.items():
-            sets.append((str(k), str(v)))
-        sim_inputs: list[tuple[str, str]] = [("netlist", str(bundle_dir))]
-        if pex_ref:
-            sim_inputs.append(("pex_archive", pex_ref))
+        sim_inputs, sets = _build_seancer_sim_spec(
+            job_kind=job_kind,
+            sim_cfg=sim_cfg,
+            project=project,
+            run_spec=run_spec,
+            sim_info=sim_info,
+            entry_default=str(bundle_info["entry"]) if bundle_info.get("entry") else None,
+            netlist_input=str(bundle_dir),
+            pex_ref=pex_ref,
+            pex_top=getattr(args, "pex_top", None),
+            pex_include=getattr(args, "pex_include", None),
+        )
         s_status, s_info, s_steps = _submit_seancer_job(
             seancer_bin=seancer_bin,
             job_kind=job_kind,
@@ -2421,6 +2925,7 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
         )
         s_info["bundle"] = bundle_info
         steps.extend(s_steps)
+        summary["job_kind"] = job_kind
         summary["remote"] = s_info
         summary["status"] = s_status
         summary["verified"] = s_status == "verified"
@@ -2437,6 +2942,26 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
             "top": top_netlist,
             "results_dir": str(results_dir),
         }
+        if backend == "seancer":
+            job_kind = str(sim_cfg.get("job_type") or "sim.spectre@1")
+            sim_inputs, sim_sets = _build_seancer_sim_spec(
+                job_kind=job_kind,
+                sim_cfg=sim_cfg,
+                project=project,
+                run_spec=run_spec,
+                sim_info=sim_info,
+                entry_default=str(top_netlist) if top_netlist else None,
+                netlist_input=str(sim_dir),
+                pex_ref=pex_ref,
+                pex_top=getattr(args, "pex_top", None),
+                pex_include=getattr(args, "pex_include", None),
+            )
+            handoff["job_kind"] = job_kind
+            handoff["inputs"] = [{"name": k, "value": v} for k, v in sim_inputs]
+            handoff["sets"] = [{"name": k, "value": v} for k, v in sim_sets]
+            summary["job_kind"] = job_kind
+            summary["inputs"] = handoff["inputs"]
+            summary["sets"] = handoff["sets"]
         if pex_ref:
             handoff["pex_ref"] = pex_ref
         if getattr(args, "pex_top", None):
@@ -2445,6 +2970,7 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
             handoff["pex_include"] = str(args.pex_include).strip()
         handoff_path.write_text(json.dumps(handoff, indent=2) + "\n", encoding="utf-8")
         steps.append({"step": f"{backend}_handoff", "returncode": 0, "handoff": str(handoff_path)})
+        summary["handoff"] = str(handoff_path)
         summary["status"] = "handoff"
         summary["verified"] = False
         summary["ok"] = False
@@ -4078,26 +4604,25 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                     }
                     check_statuses.append("unchecked")
         elif backend == "seancer" and args.submit:
-            seancer_bin = find_tool(str(drc_cfg.get("command") or "seancer"), None, prefix)
+            seancer_bin = find_tool(str(drc_cfg.get("command") or "seancer"), None, prefix) or (
+                str(drc_cfg.get("command") or "seancer") if args.dry_run else None
+            )
             if not seancer_bin:
                 raise RuntimeError("seancer binary not found on PATH or --prefix / PLAIN_ANALOG_HOME.")
             job_kind = str(drc_cfg.get("job_type") or "layout.calibre-drc@1")
-            remote_pdk = str(drc_cfg.get("pdk") or (project.get("pdk") or {}).get("id") or "").strip()
-            sets: list[tuple[str, str]] = []
-            if remote_pdk:
-                sets.append(("pdk", remote_pdk))
-            if drc_cfg.get("rule"):
-                sets.append(("rule", str(drc_cfg["rule"])))
-            if args.top:
-                sets.append(("top", args.top))
-            for k, v in (drc_cfg.get("params") or {}).items():
-                sets.append((str(k), str(v)))
+            drc_inputs, sets = _build_seancer_drc_spec(
+                job_kind=job_kind,
+                drc_cfg=drc_cfg,
+                project=project,
+                layout_input=layout_input,
+                top=args.top,
+            )
             drc_submit_cfg = dict(drc_cfg)
             drc_submit_cfg.setdefault("mode", "batch")
             s_status, drc_result, s_steps = _submit_seancer_job(
                 seancer_bin=seancer_bin,
                 job_kind=job_kind,
-                inputs=[("layout", layout_input)],
+                inputs=drc_inputs,
                 sets=sets,
                 run_id=f"{run_dir.name}-drc",
                 cfg=drc_submit_cfg,
@@ -4116,26 +4641,38 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 drc_failed = True
         else:
             handoff = run_dir / f"{backend}-drc-handoff.json"
-            if not args.dry_run:
-                handoff.write_text(
-                    json.dumps(
-                        {
-                            "backend": backend,
-                            "config": drc_cfg,
-                            "gds": str(gds_path) if gds_path is not None else None,
-                            "layout_ref": layout_ref,
-                        },
-                        indent=2,
-                    )
-                    + "\n",
-                    encoding="utf-8",
-                )
+            drc_handoff_doc: dict[str, Any] = {
+                "backend": backend,
+                "config": drc_cfg,
+                "gds": str(gds_path) if gds_path is not None else None,
+                "layout_ref": layout_ref,
+            }
             drc_result = {
                 "status": "dry_run" if args.dry_run else "handoff",
                 "ok": False,
                 "backend": backend,
                 "handoff": str(handoff),
             }
+            if backend == "seancer":
+                job_kind = str(drc_cfg.get("job_type") or "layout.calibre-drc@1")
+                drc_inputs, drc_sets = _build_seancer_drc_spec(
+                    job_kind=job_kind,
+                    drc_cfg=drc_cfg,
+                    project=project,
+                    layout_input=layout_input,
+                    top=args.top,
+                )
+                drc_handoff_doc["job_kind"] = job_kind
+                drc_handoff_doc["inputs"] = [{"name": k, "value": v} for k, v in drc_inputs]
+                drc_handoff_doc["sets"] = [{"name": k, "value": v} for k, v in drc_sets]
+                drc_result["job_kind"] = job_kind
+                drc_result["inputs"] = drc_handoff_doc["inputs"]
+                drc_result["sets"] = drc_handoff_doc["sets"]
+            if not args.dry_run:
+                handoff.write_text(
+                    json.dumps(drc_handoff_doc, indent=2) + "\n",
+                    encoding="utf-8",
+                )
             steps.append({"step": f"drc_{backend}_handoff", "returncode": 0, "handoff": str(handoff)})
             check_statuses.append("dry_run" if args.dry_run else "handoff")
 
@@ -4349,36 +4886,30 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                         }
                         check_statuses.append("unchecked")
             elif backend == "seancer" and args.submit:
-                seancer_bin = find_tool(str(lvs_cfg.get("command") or "seancer"), None, prefix)
+                seancer_bin = find_tool(str(lvs_cfg.get("command") or "seancer"), None, prefix) or (
+                    str(lvs_cfg.get("command") or "seancer") if args.dry_run else None
+                )
                 if not seancer_bin:
                     raise RuntimeError("seancer binary not found on PATH or --prefix / PLAIN_ANALOG_HOME.")
                 if not netlist_path and not args.dry_run:
                     raise RuntimeError("LVS requires --ckt or --schematic.")
                 job_kind = str(lvs_cfg.get("job_type") or "layout.calibre-lvs@1")
-                remote_pdk = str(lvs_cfg.get("pdk") or (project.get("pdk") or {}).get("id") or "").strip()
-                extra_lvs_params = lvs_cfg.get("params") if isinstance(lvs_cfg.get("params"), dict) else {}
-                sets = []
-                if remote_pdk:
-                    sets.append(("pdk", remote_pdk))
-                if lvs_cfg.get("rule"):
-                    sets.append(("rule", str(lvs_cfg["rule"])))
-                if args.top:
-                    sets.append(("top", args.top))
-                if subckt_name and subckt_name != args.top and "schematic_top" not in extra_lvs_params:
-                    sets.append(("schematic_top", subckt_name))
-                if no_server_device_map and "device_map" not in extra_lvs_params:
-                    sets.append(("device_map", "false"))
-                for k, v in extra_lvs_params.items():
-                    sets.append((str(k), str(v)))
+                lvs_inputs, sets = _build_seancer_lvs_spec(
+                    job_kind=job_kind,
+                    lvs_cfg=lvs_cfg,
+                    project=project,
+                    layout_input=layout_input,
+                    schematic_input=str(netlist_path or f"<assembled.{lvs_ext}>"),
+                    top=args.top,
+                    subckt_name=subckt_name,
+                    no_server_device_map=no_server_device_map,
+                )
                 lvs_submit_cfg = dict(lvs_cfg)
                 lvs_submit_cfg.setdefault("mode", "batch")
                 s_status, lvs_result, s_steps = _submit_seancer_job(
                     seancer_bin=seancer_bin,
                     job_kind=job_kind,
-                    inputs=[
-                        ("layout", layout_input),
-                        ("schematic", str(netlist_path or f"<assembled.{lvs_ext}>")),
-                    ],
+                    inputs=lvs_inputs,
                     sets=sets,
                     run_id=f"{run_dir.name}-lvs",
                     cfg=lvs_submit_cfg,
@@ -4401,37 +4932,29 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                     failed = True
             else:
                 handoff = run_dir / f"{backend}-lvs-handoff.json"
-                if not args.dry_run:
-                    handoff.write_text(
-                        json.dumps(
-                            {
-                                "backend": backend,
-                                "handoff_status": "created",
-                                "job_status": "not_run",
-                                "lvs_verdict": "not_run",
-                                "signoff": signoff_mode,
-                                "reference_origin": (
-                                    "sealed_circuit_signoff"
-                                    if signoff_ctx is not None
-                                    else ("direct_schematic_exploratory" if args.schematic else "assembled_circuit_exploratory")
-                                ),
-                                "config": lvs_cfg,
-                                "gds": str(gds_path) if gds_path is not None else None,
-                                "layout_ref": layout_ref,
-                                "gds_sha256": gds_sha256_initial,
-                                "schematic": str(netlist_path) if netlist_path else None,
-                                "cdl_sha256": cdl_sha256,
-                                "lvs_format": lvs_format,
-                                "device_map": device_map_info,
-                                "no_server_device_map": no_server_device_map,
-                                "top": args.top,
-                                "subckt": subckt_name,
-                            },
-                            indent=2,
-                        )
-                        + "\n",
-                        encoding="utf-8",
-                    )
+                lvs_handoff_doc: dict[str, Any] = {
+                    "backend": backend,
+                    "handoff_status": "created",
+                    "job_status": "not_run",
+                    "lvs_verdict": "not_run",
+                    "signoff": signoff_mode,
+                    "reference_origin": (
+                        "sealed_circuit_signoff"
+                        if signoff_ctx is not None
+                        else ("direct_schematic_exploratory" if args.schematic else "assembled_circuit_exploratory")
+                    ),
+                    "config": lvs_cfg,
+                    "gds": str(gds_path) if gds_path is not None else None,
+                    "layout_ref": layout_ref,
+                    "gds_sha256": gds_sha256_initial,
+                    "schematic": str(netlist_path) if netlist_path else None,
+                    "cdl_sha256": cdl_sha256,
+                    "lvs_format": lvs_format,
+                    "device_map": device_map_info,
+                    "no_server_device_map": no_server_device_map,
+                    "top": args.top,
+                    "subckt": subckt_name,
+                }
                 lvs_result = {
                     "status": "dry_run" if args.dry_run else "handoff",
                     "ok": False,
@@ -4440,6 +4963,29 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                     "device_map": device_map_info,
                     "handoff": str(handoff),
                 }
+                if backend == "seancer":
+                    job_kind = str(lvs_cfg.get("job_type") or "layout.calibre-lvs@1")
+                    lvs_inputs, lvs_sets = _build_seancer_lvs_spec(
+                        job_kind=job_kind,
+                        lvs_cfg=lvs_cfg,
+                        project=project,
+                        layout_input=layout_input,
+                        schematic_input=str(netlist_path or f"<assembled.{lvs_ext}>"),
+                        top=args.top,
+                        subckt_name=subckt_name,
+                        no_server_device_map=no_server_device_map,
+                    )
+                    lvs_handoff_doc["job_kind"] = job_kind
+                    lvs_handoff_doc["inputs"] = [{"name": k, "value": v} for k, v in lvs_inputs]
+                    lvs_handoff_doc["sets"] = [{"name": k, "value": v} for k, v in lvs_sets]
+                    lvs_result["job_kind"] = job_kind
+                    lvs_result["inputs"] = lvs_handoff_doc["inputs"]
+                    lvs_result["sets"] = lvs_handoff_doc["sets"]
+                if not args.dry_run:
+                    handoff.write_text(
+                        json.dumps(lvs_handoff_doc, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
                 steps.append({"step": f"lvs_{backend}_handoff", "returncode": 0, "handoff": str(handoff)})
                 check_statuses.append("dry_run" if args.dry_run else "handoff")
         lvs_stage_status = check_statuses[-1] if check_statuses else None
@@ -4486,44 +5032,41 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
             if st == "failed":
                 failed = True
         elif backend == "seancer" and args.submit:
-            seancer_bin = find_tool(str(pex_cfg.get("command") or "seancer"), None, prefix)
+            seancer_bin = find_tool(str(pex_cfg.get("command") or "seancer"), None, prefix) or (
+                str(pex_cfg.get("command") or "seancer") if args.dry_run else None
+            )
             if not seancer_bin:
                 raise RuntimeError("seancer binary not found on PATH or --prefix / PLAIN_ANALOG_HOME.")
-            if not pex_netlist_path and not args.dry_run:
-                raise RuntimeError("Remote seancer PEX requires --ckt or --schematic.")
-            sched_mode = str(pex_cfg.get("mode") or "batch").strip().lower()
-            if sched_mode not in ("batch", "call"):
-                raise ValueError(
-                    f"Unsupported Seancer PEX scheduling mode: {sched_mode!r} (expected 'batch' or 'call')."
-                )
             job_kind = str(pex_cfg.get("job_type") or "layout.calibre-pex@1")
-            remote_pdk = str(pex_cfg.get("pdk") or (project.get("pdk") or {}).get("id") or "").strip()
-            pex_extract = _resolve_calibre_pex_extract(pdk_dir, pex_cfg, args.extract, args.pex_mode)
-            extra_pex_params = pex_cfg.get("params") if isinstance(pex_cfg.get("params"), dict) else {}
-            sets = []
-            if remote_pdk:
-                sets.append(("pdk", remote_pdk))
-            if pex_cfg.get("rule"):
-                sets.append(("rule", str(pex_cfg["rule"])))
-            if pex_extract and "extract" not in extra_pex_params:
-                sets.append(("extract", pex_extract))
-            if args.top:
-                sets.append(("top", args.top))
-            if subckt_name and subckt_name != args.top and "schematic_top" not in extra_pex_params:
-                sets.append(("schematic_top", subckt_name))
-            if no_server_device_map and "device_map" not in extra_pex_params:
-                sets.append(("device_map", "false"))
-            for k, v in extra_pex_params.items():
-                sets.append((str(k), str(v)))
+            is_pa_verify_pex = _is_seancer_pa_verify_kind(job_kind)
+            if not is_pa_verify_pex and not pex_netlist_path and not args.dry_run:
+                raise RuntimeError("Remote seancer PEX requires --ckt or --schematic.")
+            if pex_netlist_path is not None:
+                pex_sch_input: str | None = str(pex_netlist_path)
+            elif is_pa_verify_pex:
+                pex_sch_input = f"<assembled.{lvs_ext}>" if (args.dry_run and args.ckt) else None
+            else:
+                pex_sch_input = f"<assembled.{lvs_ext}>"
+            pex_inputs, sets, pex_meta = _build_seancer_pex_spec(
+                job_kind=job_kind,
+                pex_cfg=pex_cfg,
+                project=project,
+                pdk_dir=pdk_dir,
+                layout_input=layout_input,
+                schematic_input=pex_sch_input,
+                top=args.top,
+                subckt_name=subckt_name,
+                cli_extract=args.extract,
+                cli_pex_mode=args.pex_mode,
+                cli_no_coupling=bool(args.pex_no_coupling),
+                no_server_device_map=no_server_device_map,
+            )
             pex_submit_cfg = dict(pex_cfg)
-            pex_submit_cfg["mode"] = sched_mode
+            pex_submit_cfg["mode"] = pex_meta["sched_mode"]
             s_status, pex_result, s_steps = _submit_seancer_job(
                 seancer_bin=seancer_bin,
                 job_kind=job_kind,
-                inputs=[
-                    ("layout", layout_input),
-                    ("schematic", str(pex_netlist_path or f"<assembled.{lvs_ext}>")),
-                ],
+                inputs=pex_inputs,
                 sets=sets,
                 run_id=f"{run_dir.name}-pex",
                 cfg=pex_submit_cfg,
@@ -4540,54 +5083,78 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 pex_result["lvs_format"] = lvs_format
                 if device_map_info:
                     pex_result["device_map"] = device_map_info
+                if is_pa_verify_pex:
+                    pex_result["pex_mode"] = pex_meta["pex_mode"]
+                    pex_result["coupling"] = pex_meta["coupling"]
             steps.extend(s_steps)
             check_statuses.append(s_status)
             if s_status == "failed":
                 failed = True
         else:
-            if backend == "seancer":
-                handoff_mode = str(pex_cfg.get("mode") or "batch").strip().lower()
-                if handoff_mode not in ("batch", "call"):
-                    raise ValueError(
-                        f"Unsupported Seancer PEX scheduling mode: {handoff_mode!r} (expected 'batch' or 'call')."
-                    )
-            else:
-                handoff_mode = str(args.pex_mode or pex_cfg.get("mode") or "rc").strip().lower()
-            pex_extract = _resolve_calibre_pex_extract(pdk_dir, pex_cfg, args.extract, args.pex_mode)
             handoff = run_dir / f"{backend}-pex-handoff.json"
-            if not args.dry_run:
-                handoff.write_text(
-                    json.dumps(
-                        {
-                            "backend": backend,
-                            "handoff_status": "created",
-                            "job_status": "not_run",
-                            "signoff": signoff_mode,
-                            "reference_origin": (
-                                "sealed_circuit_signoff"
-                                if signoff_ctx is not None
-                                else ("direct_schematic_exploratory" if args.schematic else "assembled_circuit_exploratory")
-                            ),
-                            "config": pex_cfg,
-                            "gds": str(gds_path) if gds_path is not None else None,
-                            "layout_ref": layout_ref,
-                            "gds_sha256": gds_sha256_initial,
-                            "schematic": str(pex_netlist_path) if pex_netlist_path else None,
-                            "cdl_sha256": cdl_sha256,
-                            "lvs_format": lvs_format,
-                            "device_map": device_map_info,
-                            "no_server_device_map": no_server_device_map,
-                            "top": args.top,
-                            "subckt": subckt_name,
-                            "mode": handoff_mode,
-                            "extract": pex_extract,
-                            "out": str(pex_out),
-                        },
-                        indent=2,
-                    )
-                    + "\n",
-                    encoding="utf-8",
+            if backend == "seancer":
+                job_kind = str(pex_cfg.get("job_type") or "layout.calibre-pex@1")
+                is_pa_verify_pex = _is_seancer_pa_verify_kind(job_kind)
+                if pex_netlist_path is not None:
+                    pex_sch_input = str(pex_netlist_path)
+                elif is_pa_verify_pex:
+                    pex_sch_input = f"<assembled.{lvs_ext}>" if (args.dry_run and args.ckt) else None
+                else:
+                    pex_sch_input = f"<assembled.{lvs_ext}>"
+                pex_inputs, pex_sets, pex_meta = _build_seancer_pex_spec(
+                    job_kind=job_kind,
+                    pex_cfg=pex_cfg,
+                    project=project,
+                    pdk_dir=pdk_dir,
+                    layout_input=layout_input,
+                    schematic_input=pex_sch_input,
+                    top=args.top,
+                    subckt_name=subckt_name,
+                    cli_extract=args.extract,
+                    cli_pex_mode=args.pex_mode,
+                    cli_no_coupling=bool(args.pex_no_coupling),
+                    no_server_device_map=no_server_device_map,
                 )
+                handoff_mode = pex_meta["sched_mode"]
+                pex_extract = pex_meta["extract"]
+            else:
+                job_kind = ""
+                is_pa_verify_pex = False
+                pex_inputs = []
+                pex_sets = []
+                pex_meta = {"sched_mode": None, "pex_mode": None, "coupling": None, "extract": None}
+                handoff_mode = str(args.pex_mode or pex_cfg.get("mode") or "rc").strip().lower()
+                pex_extract = _resolve_calibre_pex_extract(pdk_dir, pex_cfg, args.extract, args.pex_mode)
+
+            pex_handoff_doc: dict[str, Any] = {
+                "backend": backend,
+                "handoff_status": "created",
+                "job_status": "not_run",
+                "signoff": signoff_mode,
+                "reference_origin": (
+                    "sealed_circuit_signoff"
+                    if signoff_ctx is not None
+                    else (
+                        "direct_schematic_exploratory"
+                        if args.schematic
+                        else ("assembled_circuit_exploratory" if args.ckt else "none")
+                    )
+                ),
+                "config": pex_cfg,
+                "gds": str(gds_path) if gds_path is not None else None,
+                "layout_ref": layout_ref,
+                "gds_sha256": gds_sha256_initial,
+                "schematic": str(pex_netlist_path) if pex_netlist_path else None,
+                "cdl_sha256": cdl_sha256,
+                "lvs_format": lvs_format,
+                "device_map": device_map_info,
+                "no_server_device_map": no_server_device_map,
+                "top": args.top,
+                "subckt": subckt_name,
+                "mode": handoff_mode,
+                "extract": pex_extract,
+                "out": str(pex_out),
+            }
             pex_result = {
                 "status": "dry_run" if args.dry_run else "handoff",
                 "ok": False,
@@ -4598,6 +5165,23 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 "extract": pex_extract,
                 "handoff": str(handoff),
             }
+            if backend == "seancer":
+                pex_handoff_doc["job_kind"] = job_kind
+                pex_handoff_doc["inputs"] = [{"name": k, "value": v} for k, v in pex_inputs]
+                pex_handoff_doc["sets"] = [{"name": k, "value": v} for k, v in pex_sets]
+                pex_result["job_kind"] = job_kind
+                pex_result["inputs"] = pex_handoff_doc["inputs"]
+                pex_result["sets"] = pex_handoff_doc["sets"]
+                if is_pa_verify_pex:
+                    pex_handoff_doc["pex_mode"] = pex_meta["pex_mode"]
+                    pex_handoff_doc["coupling"] = pex_meta["coupling"]
+                    pex_result["pex_mode"] = pex_meta["pex_mode"]
+                    pex_result["coupling"] = pex_meta["coupling"]
+            if not args.dry_run:
+                handoff.write_text(
+                    json.dumps(pex_handoff_doc, indent=2) + "\n",
+                    encoding="utf-8",
+                )
             steps.append({"step": f"pex_{backend}_handoff", "returncode": 0, "handoff": str(handoff)})
             check_statuses.append("dry_run" if args.dry_run else "handoff")
         pex_stage_status = check_statuses[-1] if check_statuses else None
@@ -4749,6 +5333,8 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
             summary["pex_summary"] = pex_result["pex_summary"]
         if pex_result.get("pex_summary_path"):
             summary["pex_summary_path"] = pex_result["pex_summary_path"]
+        if pex_result.get("pex_sp"):
+            summary["pex_sp"] = pex_result["pex_sp"]
     for fname in ("verify-summary.json", "summary.json"):
         (run_dir / fname).write_text(
             json.dumps(summary, indent=2) + "\n", encoding="utf-8", newline="\n"
@@ -4933,7 +5519,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument(
         "--layout-ref",
         default=None,
-        help="Remote Seancer server_only layout ref (<server>:<kind>/<task_id>/layout.gds) for Calibre DRC/LVS/PEX without local GDS.",
+        help="Remote Seancer server_only layout ref (<server>:<kind>/<task_id>/layout.gds) for remote Seancer DRC/LVS/PEX without local GDS.",
     )
     p_ver.add_argument(
         "--no-server-device-map",
@@ -4994,12 +5580,12 @@ def main(argv: list[str] | None = None) -> int:
         "--pex-mode",
         choices=("c", "rc", "rcc"),
         default=None,
-        help="PEX extraction mode: c|rc for pa-verify pex, or rcc|rc|c for remote Seancer PEX (overrides config).",
+        help="PEX extraction mode: c|rc for pa-verify pex / layout.pa-verify-pex@1, or rcc|rc|c for layout.calibre-pex@1 (overrides config).",
     )
     p_ver.add_argument(
         "--pex-no-coupling",
         action="store_true",
-        help="Extract grounded capacitance only (--no-coupling) in pa-verify pex.",
+        help="Extract grounded capacitance only (--no-coupling in pa-verify pex; --set coupling=false in layout.pa-verify-pex@1).",
     )
     p_ver.add_argument(
         "--pex-stack",
