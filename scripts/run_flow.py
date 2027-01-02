@@ -1738,7 +1738,7 @@ _SPECTRE_ONLY_SIM_PARAMS = frozenset(
 _CALIBRE_ONLY_DRC_PARAMS = frozenset({"rule", "window"})
 _CALIBRE_ONLY_LVS_PARAMS = frozenset({"rule", "device_map"})
 _CALIBRE_ONLY_PEX_PARAMS = frozenset(
-    {"extract", "rule", "netlist_format", "device_map", "schematic_top"}
+    {"extract", "rule", "netlist_format", "device_map", "schematic_top", "ground", "ground_export"}
 )
 
 
@@ -2068,6 +2068,30 @@ def _build_seancer_lvs_spec(
     return inputs, sets
 
 
+def _resolve_optional_pex_ground(cli_ground: Any, pex_cfg: dict[str, Any]) -> str | None:
+    raw = cli_ground if cli_ground is not None else pex_cfg.get("ground")
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"Unsupported PEX ground value: {raw!r} (expected net name or '0').")
+    val = str(raw).strip()
+    return val if val else None
+
+
+def _resolve_optional_pex_ground_export(cli_ground_export: Any, pex_cfg: dict[str, Any]) -> str | None:
+    raw = cli_ground_export if cli_ground_export is not None else pex_cfg.get("ground_export")
+    if raw is None:
+        return None
+    val = str(raw).strip().lower()
+    if not val:
+        return None
+    if val not in ("none", "global"):
+        raise ValueError(
+            f"Unsupported PEX ground_export value: {raw!r} (expected 'none' or 'global')."
+        )
+    return val
+
+
 def _build_seancer_pex_spec(
     *,
     job_kind: str,
@@ -2082,12 +2106,23 @@ def _build_seancer_pex_spec(
     cli_pex_mode: str | None,
     cli_no_coupling: bool,
     no_server_device_map: bool,
+    cli_pex_ground: str | None = None,
+    cli_pex_ground_export: str | None = None,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str]], dict[str, Any]]:
     """Assemble Seancer `--in`, `--set`, and metadata for layout.pa-verify-pex@1 or layout.calibre-pex@1."""
     remote_pdk = str(pex_cfg.get("pdk") or (project.get("pdk") or {}).get("id") or "").strip()
     raw_extra = pex_cfg.get("params") if isinstance(pex_cfg.get("params"), dict) else {}
 
     if _is_seancer_pa_verify_kind(job_kind):
+        if cli_pex_ground is not None and str(cli_pex_ground).strip():
+            raise ValueError(
+                "--pex-ground is only supported for layout.calibre-pex@1, not layout.pa-verify-pex@1 "
+                "(for open pa-verify PEX, override substrate_net via --pex-stack / --stack)."
+            )
+        if cli_pex_ground_export is not None and str(cli_pex_ground_export).strip():
+            raise ValueError(
+                "--pex-ground-export is only supported for layout.calibre-pex@1, not layout.pa-verify-pex@1."
+            )
         extra = {
             str(k).strip(): v
             for k, v in raw_extra.items()
@@ -2178,6 +2213,8 @@ def _build_seancer_pex_spec(
                 "pex_mode": pex_mode_val,
                 "coupling": coupling_bool,
                 "extract": None,
+                "ground": None,
+                "ground_export": None,
             },
         )
 
@@ -2189,6 +2226,15 @@ def _build_seancer_pex_spec(
         )
     pex_extract = _resolve_calibre_pex_extract(pdk_dir, pex_cfg, cli_extract, cli_pex_mode)
     extra_params = {str(k): v for k, v in raw_extra.items()}
+    is_calibre_pex = "calibre" in str(job_kind or "").strip().lower()
+    pex_ground = _resolve_optional_pex_ground(cli_pex_ground, pex_cfg) if is_calibre_pex else None
+    pex_ground_export = (
+        _resolve_optional_pex_ground_export(cli_pex_ground_export, pex_cfg) if is_calibre_pex else None
+    )
+    cli_ground_explicit = is_calibre_pex and cli_pex_ground is not None and bool(str(cli_pex_ground).strip())
+    cli_ge_explicit = (
+        is_calibre_pex and cli_pex_ground_export is not None and bool(str(cli_pex_ground_export).strip())
+    )
     inputs = [("layout", layout_input)]
     if schematic_input:
         inputs.append(("schematic", schematic_input))
@@ -2205,9 +2251,26 @@ def _build_seancer_pex_spec(
         sets.append(("schematic_top", subckt_name))
     if no_server_device_map and "device_map" not in extra_params:
         sets.append(("device_map", "false"))
+    if pex_ground is not None and (cli_ground_explicit or "ground" not in extra_params):
+        sets.append(("ground", pex_ground))
+    if pex_ground_export is not None and (cli_ge_explicit or "ground_export" not in extra_params):
+        sets.append(("ground_export", pex_ground_export))
     for k, v in extra_params.items():
-        if v is not None:
-            sets.append((str(k), _format_seancer_value(v)))
+        if v is None:
+            continue
+        if cli_ground_explicit and k == "ground":
+            continue
+        if cli_ge_explicit and k == "ground_export":
+            continue
+        sets.append((str(k), _format_seancer_value(v)))
+    if pex_ground is None and "ground" in extra_params and extra_params["ground"] is not None:
+        pex_ground = _format_seancer_value(extra_params["ground"]) or None
+    if (
+        pex_ground_export is None
+        and "ground_export" in extra_params
+        and extra_params["ground_export"] is not None
+    ):
+        pex_ground_export = _format_seancer_value(extra_params["ground_export"]).lower() or None
     return (
         inputs,
         sets,
@@ -2216,6 +2279,8 @@ def _build_seancer_pex_spec(
             "pex_mode": None,
             "coupling": None,
             "extract": pex_extract,
+            "ground": pex_ground,
+            "ground_export": pex_ground_export,
         },
     )
 
@@ -2397,7 +2462,51 @@ def _extract_seancer_output_metadata(info: dict[str, Any], fetch_dir: Path | Non
     if diag_files:
         info["diagnostic_files"] = diag_files
 
+    ref_net, ref_warns = _extract_seancer_reference_net(info)
+    if ref_net is not None:
+        info["reference_net"] = ref_net
+    if ref_warns:
+        existing_w = list(info.get("warnings") or [])
+        for w in ref_warns:
+            if w not in existing_w:
+                existing_w.append(w)
+        info["warnings"] = existing_w
+
     return pex_server_only
+
+
+def _extract_seancer_reference_net(info: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
+    """Extract `summary.reference_net` (or `pex_summary.reference_net`) and build non-blocking warnings."""
+    ref_net: dict[str, Any] | None = None
+    for container_key in ("summary", "pex_summary"):
+        cont = info.get(container_key)
+        if isinstance(cont, dict) and isinstance(cont.get("reference_net"), dict):
+            ref_net = cont["reference_net"]
+            break
+    if ref_net is None:
+        return None, []
+
+    warnings_out: list[str] = []
+    binding = str(ref_net.get("binding") or "").strip()
+    net_name = str(ref_net.get("net") or ref_net.get("name") or ref_net.get("ground") or "").strip()
+    raw_warns = ref_net.get("warnings")
+    extra_warns: list[str] = []
+    if isinstance(raw_warns, list):
+        extra_warns = [str(w).strip() for w in raw_warns if str(w).strip()]
+    elif isinstance(raw_warns, str) and raw_warns.strip():
+        extra_warns = [raw_warns.strip()]
+
+    if binding.lower() == "floating_internal":
+        net_desc = f" (net={net_name})" if net_name else ""
+        warnings_out.append(
+            f"PEX reference_net binding is 'floating_internal'{net_desc}: "
+            "extracted ground/substrate reference is not bound to a top-level port; "
+            "verify testbench reference connection or pass --pex-ground / --pex-ground-export global."
+        )
+    for w in extra_warns:
+        if w not in warnings_out:
+            warnings_out.append(w)
+    return ref_net, warnings_out
 
 
 _SIGSEGV_EXIT_CODES = (139, -11)
@@ -5661,6 +5770,15 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
         pex_stack = Path(args.pex_stack).expanduser().resolve() if args.pex_stack else None
 
         if backend == "pa-verify":
+            if getattr(args, "pex_ground", None) is not None and str(args.pex_ground).strip():
+                raise ValueError(
+                    "--pex-ground is only supported for remote layout.calibre-pex@1, not local pa-verify "
+                    "(override substrate_net via --pex-stack / --stack)."
+                )
+            if getattr(args, "pex_ground_export", None) is not None and str(args.pex_ground_export).strip():
+                raise ValueError(
+                    "--pex-ground-export is only supported for remote layout.calibre-pex@1, not local pa-verify."
+                )
             pex_mode = str(args.pex_mode or pex_cfg.get("mode") or "rc").strip().lower()
             if pex_mode not in ("c", "rc"):
                 raise ValueError(f"Unsupported pa-verify PEX mode: {pex_mode!r} (expected 'c' or 'rc').")
@@ -5714,6 +5832,8 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 cli_pex_mode=args.pex_mode,
                 cli_no_coupling=bool(args.pex_no_coupling),
                 no_server_device_map=no_server_device_map,
+                cli_pex_ground=getattr(args, "pex_ground", None),
+                cli_pex_ground_export=getattr(args, "pex_ground_export", None),
             )
             pex_submit_cfg = dict(pex_cfg)
             pex_submit_cfg["mode"] = pex_meta["sched_mode"]
@@ -5740,7 +5860,21 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 if is_pa_verify_pex:
                     pex_result["pex_mode"] = pex_meta["pex_mode"]
                     pex_result["coupling"] = pex_meta["coupling"]
+                else:
+                    if pex_meta.get("ground") is not None:
+                        pex_result["ground"] = pex_meta["ground"]
+                    if pex_meta.get("ground_export") is not None:
+                        pex_result["ground_export"] = pex_meta["ground_export"]
             steps.extend(s_steps)
+            if isinstance(pex_result, dict) and pex_result.get("reference_net") is not None and pex_result.get("warnings"):
+                steps.append(
+                    {
+                        "step": "pex_reference_net_warning",
+                        "returncode": 0,
+                        "reference_net": pex_result["reference_net"],
+                        "warnings": list(pex_result["warnings"]),
+                    }
+                )
             check_statuses.append(s_status)
             if s_status == "failed":
                 failed = True
@@ -5768,6 +5902,8 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                     cli_pex_mode=args.pex_mode,
                     cli_no_coupling=bool(args.pex_no_coupling),
                     no_server_device_map=no_server_device_map,
+                    cli_pex_ground=getattr(args, "pex_ground", None),
+                    cli_pex_ground_export=getattr(args, "pex_ground_export", None),
                 )
                 handoff_mode = pex_meta["sched_mode"]
                 pex_extract = pex_meta["extract"]
@@ -5776,7 +5912,14 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                 is_pa_verify_pex = False
                 pex_inputs = []
                 pex_sets = []
-                pex_meta = {"sched_mode": None, "pex_mode": None, "coupling": None, "extract": None}
+                pex_meta = {
+                    "sched_mode": None,
+                    "pex_mode": None,
+                    "coupling": None,
+                    "extract": None,
+                    "ground": None,
+                    "ground_export": None,
+                }
                 handoff_mode = str(args.pex_mode or pex_cfg.get("mode") or "rc").strip().lower()
                 pex_extract = _resolve_calibre_pex_extract(pdk_dir, pex_cfg, args.extract, args.pex_mode)
 
@@ -5831,6 +5974,13 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
                     pex_handoff_doc["coupling"] = pex_meta["coupling"]
                     pex_result["pex_mode"] = pex_meta["pex_mode"]
                     pex_result["coupling"] = pex_meta["coupling"]
+                else:
+                    if pex_meta.get("ground") is not None:
+                        pex_handoff_doc["ground"] = pex_meta["ground"]
+                        pex_result["ground"] = pex_meta["ground"]
+                    if pex_meta.get("ground_export") is not None:
+                        pex_handoff_doc["ground_export"] = pex_meta["ground_export"]
+                        pex_result["ground_export"] = pex_meta["ground_export"]
             if not args.dry_run:
                 handoff.write_text(
                     json.dumps(pex_handoff_doc, indent=2) + "\n",
@@ -5989,6 +6139,17 @@ def cmd_verify(args: argparse.Namespace, root: Path, project: dict[str, Any], pr
             summary["pex_summary_path"] = pex_result["pex_summary_path"]
         if pex_result.get("pex_sp"):
             summary["pex_sp"] = pex_result["pex_sp"]
+        if pex_result.get("reference_net") is not None:
+            summary["reference_net"] = pex_result["reference_net"]
+    verify_warnings: list[str] = []
+    for stage_res in (drc_result, lvs_result, pex_result):
+        if isinstance(stage_res, dict):
+            for w in stage_res.get("warnings") or []:
+                ws = str(w).strip()
+                if ws and ws not in verify_warnings:
+                    verify_warnings.append(ws)
+    if verify_warnings:
+        summary["warnings"] = verify_warnings
     for fname in ("verify-summary.json", "summary.json"):
         (run_dir / fname).write_text(
             json.dumps(summary, indent=2) + "\n", encoding="utf-8", newline="\n"
@@ -6261,6 +6422,17 @@ def main(argv: list[str] | None = None) -> int:
         choices=("rcc", "rc", "c", "r"),
         default=None,
         help="Extraction mode for remote Calibre PEX (rcc|rc|c|r); overrides execution.pex.extract and calibre.json.",
+    )
+    p_ver.add_argument(
+        "--pex-ground",
+        default=None,
+        help="Reference ground net name or '0' for remote layout.calibre-pex@1 (--set ground=<val>; overrides execution.pex.ground). Not supported on pa-verify (use --pex-stack to override substrate_net).",
+    )
+    p_ver.add_argument(
+        "--pex-ground-export",
+        choices=("none", "global"),
+        default=None,
+        help="Ground export policy for remote layout.calibre-pex@1 (--set ground_export=none|global; overrides execution.pex.ground_export). Omitted by default.",
     )
     p_ver.add_argument(
         "--submit",

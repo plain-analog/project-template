@@ -5395,6 +5395,205 @@ class TestRunFlow(unittest.TestCase):
                 self.assertFalse(res_bad["ok"], f"Expected fail-closed for {bad_kind}/{bad_state}/{bad_summary}")
                 self.assertEqual(res_bad["status"], "failed")
 
+    def test_seancer_calibre_pex_ground_export_and_reference_net(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-pex-gnd-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            _make_minimal_repo(root)
+            gds = tmp / "top.gds"
+            gds.write_bytes(b"GDS")
+            sch = tmp / "top.cdl"
+            _write_lf(sch, ".SUBCKT top a b\n.ENDS\n")
+
+            cmd_log = tmp / "seancer_pex_gnd_cmds.jsonl"
+            mock_seancer_py = tmp / "mock_seancer_pex_gnd.py"
+            _write_lf(
+                mock_seancer_py,
+                "\n".join(
+                    [
+                        "import json, os, sys",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        f"with open({str(cmd_log)!r}, 'a', encoding='utf-8') as fh:",
+                        "    fh.write(json.dumps(args) + '\\n')",
+                        "if 'usage' in args:",
+                        "    print(json.dumps({'ok': True, 'can_submit': True, 'balance': 500.0, 'cap': 1000.0}))",
+                        "    sys.exit(0)",
+                        "ref_net = json.loads(os.environ.get('MOCK_REF_NET', 'null'))",
+                        "summary = {'reference_net': ref_net} if ref_net is not None else {}",
+                        "if 'run' in args:",
+                        "    print(json.dumps({'ok': True, 'handle': 'h-pex-gnd', 'state': 'succeeded', 'verdict': 'none', 'summary': summary}))",
+                        "    sys.exit(0)",
+                        "if 'result' in args:",
+                        "    if '-o' in args:",
+                        "        Path(args[args.index('-o') + 1]).mkdir(parents=True, exist_ok=True)",
+                        "    print(json.dumps({'ok': True, 'handle': 'h-pex-gnd', 'state': 'succeeded', 'verdict': 'none', 'summary': summary, 'outputs': {}}))",
+                        "    sys.exit(0)",
+                        "print(json.dumps({'ok': True}))",
+                    ]
+                )
+                + "\n",
+            )
+            seancer_shim = _make_shim(tmp / "bin", "seancer", mock_seancer_py)
+
+            def _write_proj(pex_block: str) -> None:
+                _write_lf(
+                    root / "project.yaml",
+                    "\n".join(
+                        [
+                            "schema: plain-analog-project/1",
+                            "name: pex-gnd-test",
+                            "title: PEX Ground & Reference Net Test",
+                            "toolchain: {toa: '0.3.4', rnl: '0.7.2', laylark: '0.2.4'}",
+                            "pdk: {id: mock-ext, maturity: release, path: ''}",
+                            "execution:",
+                            "  simulator: {backend: ngspice, command: ngspice}",
+                            "  drc: {backend: pa-verify, command: pa-verify}",
+                            "  lvs: {backend: pa-verify, command: pa-verify}",
+                            f"  pex: {pex_block}",
+                            "paths: {runs: runs}",
+                        ]
+                    )
+                    + "\n",
+                )
+
+            def _run_verify(
+                run_id: str, extra: list[str], *, ref_net: dict[str, Any] | None = None, as_json: bool = True
+            ) -> subprocess.CompletedProcess[str]:
+                cmd = [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    *(["--json"] if as_json else []),
+                    "verify",
+                    "--kind",
+                    "pex",
+                    "--gds",
+                    str(gds),
+                    "--schematic",
+                    str(sch),
+                    "--top",
+                    "top",
+                    "--run-id",
+                    run_id,
+                    *extra,
+                ]
+                env = dict(os.environ)
+                env["MOCK_REF_NET"] = json.dumps(ref_net)
+                return subprocess.run(cmd, capture_output=True, text=True, env=env)
+
+            # 1. Default calibre-pex@1 omits ground & ground_export when not passed
+            _write_proj(
+                f"{{backend: seancer, command: {seancer_shim.as_posix()}, job_type: layout.calibre-pex@1, mode: batch, extract: rcc}}"
+            )
+            p_def = _run_verify("ut-gnd-default", ["--submit", "--dry-run"])
+            self.assertEqual(p_def.returncode, 0, p_def.stdout + p_def.stderr)
+            def_sets = {s["name"]: s["value"] for s in json.loads(p_def.stdout)["pex"]["sets"]}
+            self.assertNotIn("ground", def_sets)
+            self.assertNotIn("ground_export", def_sets)
+
+            # 2. Dry-run + handoff + submit with --pex-ground VSUB_CHIP --pex-ground-export global
+            p_dry = _run_verify(
+                "ut-gnd-dry",
+                ["--pex-ground", "VSUB_CHIP", "--pex-ground-export", "global", "--submit", "--dry-run"],
+            )
+            self.assertEqual(p_dry.returncode, 0, p_dry.stdout + p_dry.stderr)
+            dry_out = json.loads(p_dry.stdout)
+            dry_sets = {s["name"]: s["value"] for s in dry_out["pex"]["sets"]}
+            self.assertEqual(dry_sets["ground"], "VSUB_CHIP")
+            self.assertEqual(dry_sets["ground_export"], "global")
+            self.assertIn("ground=VSUB_CHIP", dry_out["pex"]["cmd"])
+            self.assertIn("ground_export=global", dry_out["pex"]["cmd"])
+
+            p_ho = _run_verify(
+                "ut-gnd-ho",
+                ["--pex-ground", "0", "--pex-ground-export", "global"],
+            )
+            self.assertEqual(p_ho.returncode, 2, p_ho.stdout + p_ho.stderr)
+            ho_out = json.loads(p_ho.stdout)
+            ho_sets = {s["name"]: s["value"] for s in ho_out["pex"]["sets"]}
+            self.assertEqual(ho_sets["ground"], "0")
+            self.assertEqual(ho_sets["ground_export"], "global")
+            self.assertEqual(ho_out["pex"]["ground"], "0")
+            self.assertEqual(ho_out["pex"]["ground_export"], "global")
+            ho_doc = json.loads(Path(ho_out["pex"]["handoff"]).read_text(encoding="utf-8"))
+            self.assertEqual(ho_doc["ground"], "0")
+            self.assertEqual(ho_doc["ground_export"], "global")
+
+            # Config-level ground: 0 (parsed as YAML int 0) + ground_export: none also forwards cleanly
+            _write_proj(
+                f"{{backend: seancer, command: {seancer_shim.as_posix()}, job_type: layout.calibre-pex@1, mode: batch, extract: rcc, ground: 0, ground_export: none}}"
+            )
+            p_cfg_ho = _run_verify("ut-gnd-cfg-zero", [])
+            self.assertEqual(p_cfg_ho.returncode, 2, p_cfg_ho.stdout + p_cfg_ho.stderr)
+            cfg_sets = {s["name"]: s["value"] for s in json.loads(p_cfg_ho.stdout)["pex"]["sets"]}
+            self.assertEqual(cfg_sets["ground"], "0")
+            self.assertEqual(cfg_sets["ground_export"], "none")
+
+            # 3. Submit with reference_net binding="port" -> propagated cleanly with ZERO warnings
+            cmd_log.unlink(missing_ok=True)
+            ref_port = {"net": "VSS", "binding": "port", "warnings": []}
+            p_port = _run_verify(
+                "ut-gnd-port",
+                ["--pex-ground", "VSUB_CHIP", "--pex-ground-export", "global", "--submit"],
+                ref_net=ref_port,
+            )
+            self.assertEqual(p_port.returncode, 0, p_port.stdout + p_port.stderr)
+            port_out = json.loads(p_port.stdout)
+            self.assertEqual(port_out["status"], "verified")
+            self.assertEqual(port_out["reference_net"], ref_port)
+            self.assertEqual(port_out["pex"]["reference_net"], ref_port)
+            self.assertNotIn("warnings", port_out)
+            logged = [json.loads(ln) for ln in cmd_log.read_text(encoding="utf-8").splitlines()]
+            run_call = next(c for c in logged if "layout.calibre-pex@1" in c)
+            self.assertIn("ground=VSUB_CHIP", run_call)
+            self.assertIn("ground_export=global", run_call)
+
+            # 4. Submit with reference_net binding="floating_internal" -> non-blocking warning (rc=0)
+            ref_float = {
+                "net": "0",
+                "binding": "floating_internal",
+                "warnings": ["ground net '0' is internal to extracted subcircuit"],
+            }
+            p_float = _run_verify(
+                "ut-gnd-float",
+                ["--pex-ground", "0", "--submit"],
+                ref_net=ref_float,
+            )
+            self.assertEqual(p_float.returncode, 0, p_float.stdout + p_float.stderr)
+            float_out = json.loads(p_float.stdout)
+            self.assertEqual(float_out["status"], "verified")
+            self.assertTrue(float_out["verified"])
+            self.assertEqual(float_out["reference_net"], ref_float)
+            self.assertTrue(any("floating_internal" in w for w in float_out.get("warnings") or []))
+            self.assertTrue(
+                any("internal to extracted subcircuit" in w for w in float_out.get("warnings") or [])
+            )
+            self.assertTrue(any(s.get("step") == "pex_reference_net_warning" for s in float_out["steps"]))
+
+            # Also verify human CLI output prints explicit [warning] reminder and still exits 0
+            p_float_txt = _run_verify(
+                "ut-gnd-float-txt",
+                ["--pex-ground", "0", "--submit"],
+                ref_net=ref_float,
+                as_json=False,
+            )
+            self.assertEqual(p_float_txt.returncode, 0, p_float_txt.stdout + p_float_txt.stderr)
+            self.assertIn("[warning]", p_float_txt.stdout)
+            self.assertIn("floating_internal", p_float_txt.stdout)
+
+            # 5. layout.pa-verify-pex@1 rejects --pex-ground cleanly with guidance to --pex-stack / --stack
+            _write_proj(
+                f"{{backend: seancer, command: {seancer_shim.as_posix()}, job_type: layout.pa-verify-pex@1}}"
+            )
+            p_rej = _run_verify("ut-gnd-pa-verify-rej", ["--pex-ground", "VSS"])
+            self.assertEqual(p_rej.returncode, 1)
+            rej_out = json.loads(p_rej.stdout)
+            self.assertIn("layout.pa-verify-pex@1", rej_out["error"])
+            self.assertIn("substrate_net", rej_out["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
