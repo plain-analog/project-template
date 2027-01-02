@@ -2365,7 +2365,371 @@ def _extract_seancer_output_metadata(info: dict[str, Any], fetch_dir: Path | Non
     if pex_sp_path is not None:
         info["pex_sp"] = str(pex_sp_path)
 
+    diag_files: list[str] = []
+    seen_diag: set[str] = set()
+
+    def _add_diag(p: Path) -> None:
+        rp = str(p.resolve())
+        if rp not in seen_diag:
+            seen_diag.add(rp)
+            diag_files.append(rp)
+
+    for ent in outputs.values():
+        if isinstance(ent, dict) and ent.get("local"):
+            cand = Path(str(ent["local"]))
+            if not cand.is_absolute() and fetch_dir is not None:
+                cand = fetch_dir / cand
+            if cand.is_file():
+                _add_diag(cand)
+    if fetch_dir is not None and fetch_dir.is_dir():
+        for fname in (
+            "spectre.out",
+            "spectre.log",
+            "ngspice.log",
+            "sim.log",
+            "stdout.log",
+            "stderr.log",
+            "raw.tar.gz",
+        ):
+            cand = fetch_dir / fname
+            if cand.is_file():
+                _add_diag(cand)
+    if diag_files:
+        info["diagnostic_files"] = diag_files
+
     return pex_server_only
+
+
+_SIGSEGV_EXIT_CODES = (139, -11)
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _extract_seancer_payload_fields(payload: Any) -> dict[str, Any]:
+    """Normalize handle, task_id, kind, state, verdict, summary, and outputs from Seancer JSON."""
+    if not isinstance(payload, dict):
+        return {}
+    task_obj = payload.get("task") if isinstance(payload.get("task"), dict) else {}
+    if not task_obj and isinstance(payload.get("tasks"), list) and payload["tasks"]:
+        if isinstance(payload["tasks"][0], dict):
+            task_obj = payload["tasks"][0]
+    res_obj = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+    if not res_obj and isinstance(task_obj.get("result"), dict):
+        res_obj = task_obj["result"]
+
+    handle = payload.get("handle") or task_obj.get("handle")
+    task_id = (
+        payload.get("task_id")
+        or task_obj.get("task_id")
+        or task_obj.get("id")
+        or res_obj.get("task_id")
+    )
+    if not task_id and isinstance(handle, str) and "/" in handle:
+        cand_id = handle.rsplit("/", 1)[-1].strip()
+        if cand_id:
+            task_id = cand_id
+    kind = payload.get("kind") or task_obj.get("kind") or res_obj.get("kind")
+    state = payload.get("state") or task_obj.get("state") or res_obj.get("state")
+    verdict = payload.get("verdict") if payload.get("verdict") is not None else res_obj.get("verdict")
+    summary_obj = payload.get("summary") if payload.get("summary") is not None else res_obj.get("summary")
+    outputs_obj = payload.get("outputs") if payload.get("outputs") is not None else res_obj.get("outputs")
+    return {
+        "handle": handle,
+        "task_id": task_id,
+        "kind": kind,
+        "state": state,
+        "verdict": verdict,
+        "summary": summary_obj,
+        "outputs": outputs_obj,
+    }
+
+
+def _merge_seancer_info(info: dict[str, Any], fields: dict[str, Any]) -> None:
+    """Merge Seancer result/status/wait fields into `info` without dropping earlier diagnostics."""
+    if fields.get("handle"):
+        info["handle"] = fields["handle"]
+    if fields.get("task_id"):
+        info["task_id"] = fields["task_id"]
+    if fields.get("kind"):
+        info["job_kind"] = fields["kind"]
+    if fields.get("state"):
+        info["state"] = fields["state"]
+    if fields.get("verdict") is not None:
+        info["verdict"] = fields["verdict"]
+    if fields.get("outputs") is not None:
+        info["outputs"] = fields["outputs"]
+    incoming_summary = fields.get("summary")
+    if incoming_summary is not None:
+        if isinstance(incoming_summary, dict) and isinstance(info.get("summary"), dict):
+            merged = dict(info["summary"])
+            merged.update(incoming_summary)
+            info["summary"] = merged
+        else:
+            info["summary"] = incoming_summary
+
+
+def _evaluate_seancer_sim_result(
+    *,
+    job_kind: str,
+    outer_returncode: int,
+    payload: Any,
+    state: Any,
+    verdict: Any,
+    summary: Any,
+    strict_sim_exit: bool = False,
+) -> dict[str, Any]:
+    """Fail-closed Seancer simulation verdict evaluator (shared by direct & resumed paths).
+
+    Pass Condition A (clean exit):
+      - outer_returncode == 0, payload.ok is True, state == "succeeded", verdict not failing
+      - summary.errors in (None, 0)
+      - summary.exit_code in (None, 0)
+      - summary.raw_exit_code in (None, 0)
+      - summary.teardown_sigsegv in (None, False)
+
+    Pass Condition B (verified Spectre teardown SIGSEGV recovery, unless strict_sim_exit=True):
+      - outer_returncode == 0, payload.ok is True, state == "succeeded", verdict not failing
+      - summary.errors in (None, 0)
+      - summary.teardown_sigsegv is True and summary.waveform_verified is True
+      - At least one of summary.exit_code / summary.raw_exit_code is present, and every
+        present value is a strict int in (139, -11)
+      -> Passes with explicit warning, `teardown_sigsegv_recovered=True`, and `recovery_note`.
+
+    All other cases fail closed.
+    """
+    if outer_returncode != 0:
+        err_obj = payload.get("error") if isinstance(payload, dict) else None
+        return {
+            "ok": False,
+            "status": "failed",
+            "teardown_sigsegv_recovered": False,
+            "recovery_note": None,
+            "warnings": [],
+            "error": str(err_obj) if err_obj else f"seancer exited with code {outer_returncode}",
+        }
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        err_obj = payload.get("error") if isinstance(payload, dict) else None
+        return {
+            "ok": False,
+            "status": "failed",
+            "teardown_sigsegv_recovered": False,
+            "recovery_note": None,
+            "warnings": [],
+            "error": str(err_obj) if err_obj else "seancer returned non-JSON or ok!=true",
+        }
+
+    state_low = str(state or "").strip().lower()
+    if state_low != "succeeded":
+        return {
+            "ok": False,
+            "status": "failed",
+            "teardown_sigsegv_recovered": False,
+            "recovery_note": None,
+            "warnings": [],
+            "error": f"Fail-closed: remote simulation state is {state!r} (expected 'succeeded').",
+        }
+
+    verdict_low = str(verdict or "").strip().lower()
+    if verdict_low in ("fail", "failed", "error", "not_compared"):
+        return {
+            "ok": False,
+            "status": "failed",
+            "teardown_sigsegv_recovered": False,
+            "recovery_note": None,
+            "warnings": [],
+            "error": f"Fail-closed: remote simulation reported failing verdict {verdict!r}.",
+        }
+
+    if summary is None:
+        return {
+            "ok": True,
+            "status": "verified",
+            "teardown_sigsegv_recovered": False,
+            "recovery_note": None,
+            "warnings": [],
+            "error": None,
+        }
+    if not isinstance(summary, dict):
+        return {
+            "ok": False,
+            "status": "failed",
+            "teardown_sigsegv_recovered": False,
+            "recovery_note": None,
+            "warnings": [],
+            "error": f"Fail-closed: invalid simulation summary type {type(summary).__name__}.",
+        }
+
+    errors_val = summary.get("errors")
+    if errors_val is not None and not (_is_strict_int(errors_val) and errors_val == 0):
+        return {
+            "ok": False,
+            "status": "failed",
+            "teardown_sigsegv_recovered": False,
+            "recovery_note": None,
+            "warnings": [],
+            "error": f"Fail-closed: simulation summary reported non-zero or invalid errors={errors_val!r}.",
+        }
+
+    exit_code = summary.get("exit_code")
+    raw_exit_code = summary.get("raw_exit_code")
+    teardown_sigsegv = summary.get("teardown_sigsegv")
+    waveform_verified = summary.get("waveform_verified")
+
+    clean_exit_code = exit_code is None or (_is_strict_int(exit_code) and exit_code == 0)
+    clean_raw_exit_code = raw_exit_code is None or (_is_strict_int(raw_exit_code) and raw_exit_code == 0)
+    clean_teardown = teardown_sigsegv in (None, False)
+
+    if clean_exit_code and clean_raw_exit_code and clean_teardown:
+        return {
+            "ok": True,
+            "status": "verified",
+            "teardown_sigsegv_recovered": False,
+            "recovery_note": None,
+            "warnings": [],
+            "error": None,
+        }
+
+    if teardown_sigsegv is True and _is_seancer_spectre_kind(job_kind):
+        has_any_exit = (exit_code is not None) or (raw_exit_code is not None)
+        exit_code_sigsegv = (exit_code is None) or (
+            _is_strict_int(exit_code) and exit_code in _SIGSEGV_EXIT_CODES
+        )
+        raw_exit_code_sigsegv = (raw_exit_code is None) or (
+            _is_strict_int(raw_exit_code) and raw_exit_code in _SIGSEGV_EXIT_CODES
+        )
+        if waveform_verified is not True:
+            return {
+                "ok": False,
+                "status": "failed",
+                "teardown_sigsegv_recovered": False,
+                "recovery_note": None,
+                "warnings": [],
+                "error": (
+                    "Fail-closed: summary.teardown_sigsegv=true without summary.waveform_verified=true "
+                    f"(waveform_verified={waveform_verified!r}, exit_code={exit_code!r}, "
+                    f"raw_exit_code={raw_exit_code!r})."
+                ),
+            }
+        if not (has_any_exit and exit_code_sigsegv and raw_exit_code_sigsegv):
+            return {
+                "ok": False,
+                "status": "failed",
+                "teardown_sigsegv_recovered": False,
+                "recovery_note": None,
+                "warnings": [],
+                "error": (
+                    "Fail-closed: summary.teardown_sigsegv=true has exit codes outside (139, -11) "
+                    f"(exit_code={exit_code!r}, raw_exit_code={raw_exit_code!r})."
+                ),
+            }
+        if strict_sim_exit:
+            return {
+                "ok": False,
+                "status": "failed",
+                "teardown_sigsegv_recovered": False,
+                "recovery_note": None,
+                "warnings": [],
+                "error": (
+                    "Fail-closed (--strict-sim-exit): rejected Spectre teardown SIGSEGV recovery "
+                    f"despite waveform_verified=true (exit_code={exit_code!r}, raw_exit_code={raw_exit_code!r})."
+                ),
+            }
+        raw_files = summary.get("raw_files")
+        raw_files_part = f", raw_files={raw_files}" if _is_strict_int(raw_files) else ""
+        note = (
+            f"Recovered Spectre teardown SIGSEGV ({job_kind}; "
+            f"exit_code={exit_code}, raw_exit_code={raw_exit_code}, "
+            f"errors={errors_val if errors_val is not None else 0}, "
+            f"waveform_verified=true{raw_files_part}). "
+            "Accepted via waveform-verified teardown recovery contract; "
+            "pass --strict-sim-exit to require clean exit 0."
+        )
+        return {
+            "ok": True,
+            "status": "verified",
+            "teardown_sigsegv_recovered": True,
+            "recovery_note": note,
+            "warnings": [note],
+            "error": None,
+        }
+
+    return {
+        "ok": False,
+        "status": "failed",
+        "teardown_sigsegv_recovered": False,
+        "recovery_note": None,
+        "warnings": [],
+        "error": (
+            "Fail-closed: simulation reported non-zero or invalid exit status "
+            f"(exit_code={exit_code!r}, raw_exit_code={raw_exit_code!r}, "
+            f"teardown_sigsegv={teardown_sigsegv!r}, waveform_verified={waveform_verified!r})."
+        ),
+    }
+
+
+def _finalize_seancer_fetched_outputs(info: dict[str, Any], fetch_dir: Path | None) -> None:
+    """Extract metadata and safe archives from fetched Seancer outputs without removing diagnostics."""
+    pex_server_only = _extract_seancer_output_metadata(info, fetch_dir)
+    if fetch_dir is None:
+        return
+    outputs_map = info.get("outputs") if isinstance(info.get("outputs"), dict) else {}
+    raw_server_only = bool((outputs_map.get("raw_archive") or {}).get("server_only", False))
+    raw_tar = fetch_dir / "raw.tar.gz"
+    if not raw_server_only and raw_tar.is_file():
+        info["extracted_raw"] = _safe_extract_tar_gz(raw_tar, fetch_dir)
+    pex_tar = fetch_dir / "pex.tar.gz"
+    if not pex_server_only and pex_tar.is_file():
+        info["extracted_pex"] = _safe_extract_tar_gz(pex_tar, fetch_dir)
+        info["extracted_pex_dir"] = str(fetch_dir)
+        if "pex_sp" not in info and (fetch_dir / "pex.sp").is_file():
+            info["pex_sp"] = str((fetch_dir / "pex.sp").resolve())
+
+
+def _apply_seancer_sim_guard(
+    *,
+    job_kind: str,
+    outer_returncode: int,
+    payload: Any,
+    info: dict[str, Any],
+    sub_steps: list[dict[str, Any]],
+    step_prefix: str,
+    strict_sim_exit: bool,
+) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
+    """Run the unified fail-closed simulation verdict guard and annotate recovery warnings."""
+    eval_res = _evaluate_seancer_sim_result(
+        job_kind=job_kind,
+        outer_returncode=outer_returncode,
+        payload=payload,
+        state=info.get("state"),
+        verdict=info.get("verdict"),
+        summary=info.get("summary"),
+        strict_sim_exit=strict_sim_exit,
+    )
+    if not eval_res["ok"]:
+        info["status"] = "failed"
+        info["ok"] = False
+        info["teardown_sigsegv_recovered"] = False
+        info["error"] = eval_res["error"]
+        return "failed", info, sub_steps
+    if eval_res["teardown_sigsegv_recovered"]:
+        info["teardown_sigsegv_recovered"] = True
+        info["recovery_note"] = eval_res["recovery_note"]
+        info["warnings"] = list(eval_res["warnings"])
+        sub_steps.append(
+            {
+                "step": f"{step_prefix}_seancer_teardown_recovery",
+                "returncode": 0,
+                "teardown_sigsegv_recovered": True,
+                "note": eval_res["recovery_note"],
+            }
+        )
+    else:
+        info["teardown_sigsegv_recovered"] = False
+    info["status"] = "verified"
+    info["ok"] = True
+    return "verified", info, sub_steps
 
 
 def _submit_seancer_job(
@@ -2384,6 +2748,7 @@ def _submit_seancer_job(
     step_prefix: str,
     min_budget_cpu_min: float | None = None,
     skip_usage_check: bool = False,
+    strict_sim_exit: bool = False,
 ) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
     """Submit a live seancer job (opt-in --submit) and classify into the 5-state contract."""
     sub_steps: list[dict[str, Any]] = []
@@ -2442,33 +2807,19 @@ def _submit_seancer_job(
         )
 
     payload = _parse_json_maybe(res["stdout"])
-    task_obj = payload.get("task") if isinstance(payload, dict) and isinstance(payload.get("task"), dict) else {}
-    res_obj = payload.get("result") if isinstance(payload, dict) and isinstance(payload.get("result"), dict) else {}
-    handle = (
-        (payload.get("handle") if isinstance(payload, dict) else None)
-        or task_obj.get("handle")
-    )
-    state = (
-        (payload.get("state") if isinstance(payload, dict) else None)
-        or task_obj.get("state")
-    )
-    verdict = (
-        (payload.get("verdict") if isinstance(payload, dict) else None)
-        or res_obj.get("verdict")
-    )
-    summary_obj = (
-        (payload.get("summary") if isinstance(payload, dict) else None)
-        or res_obj.get("summary")
-    )
-    outputs_obj = (
-        (payload.get("outputs") if isinstance(payload, dict) else None)
-        or res_obj.get("outputs")
-    )
+    fields = _extract_seancer_payload_fields(payload)
+    handle = fields.get("handle")
+    task_id = fields.get("task_id")
+    state = fields.get("state")
+    verdict = fields.get("verdict")
+    summary_obj = fields.get("summary")
+    outputs_obj = fields.get("outputs")
 
     info: dict[str, Any] = {
         "backend": "seancer",
         "job_kind": job_kind,
         "handle": handle,
+        "task_id": task_id,
         "state": state,
         "verdict": verdict,
         "summary": summary_obj,
@@ -2479,7 +2830,7 @@ def _submit_seancer_job(
     if res["returncode"] == 4:
         info["status"] = "handoff"
         info["ok"] = False
-        info["note"] = "Remote seancer job is still queued/running; resume with `seancer wait <handle>`."
+        info["note"] = "Remote seancer job is still queued/running; resume with `run_flow.py sim --resume <run_dir|handle>` or `seancer wait <handle>`."
         return "handoff", info, sub_steps
 
     verdict_low = str(verdict or "").strip().lower()
@@ -2506,6 +2857,8 @@ def _submit_seancer_job(
             sub_steps[-1]["stderr_snippet"] = _snippet(res["stderr"])
         return "failed", info, sub_steps
 
+    final_rc = res["returncode"]
+    final_payload: Any = payload
     if handle and fetch_mode != "none":
         fetch_dir.mkdir(parents=True, exist_ok=True)
         fetch_cmd = [
@@ -2529,25 +2882,146 @@ def _submit_seancer_job(
             info["error"] = _snippet(f_res["stderr"] or f_res["stdout"]) or "seancer result fetch failed"
             return "failed", info, sub_steps
         info["fetched_dir"] = str(fetch_dir)
-        if isinstance(f_payload, dict):
-            if f_payload.get("summary") is not None:
-                info["summary"] = f_payload.get("summary")
-            if f_payload.get("outputs") is not None:
-                info["outputs"] = f_payload.get("outputs")
-        pex_server_only = _extract_seancer_output_metadata(info, fetch_dir)
-        outputs_map = info.get("outputs") if isinstance(info.get("outputs"), dict) else {}
-        raw_server_only = bool((outputs_map.get("raw_archive") or {}).get("server_only", False))
-        raw_tar = fetch_dir / "raw.tar.gz"
-        if not raw_server_only and raw_tar.is_file():
-            info["extracted_raw"] = _safe_extract_tar_gz(raw_tar, fetch_dir)
-        pex_tar = fetch_dir / "pex.tar.gz"
-        if not pex_server_only and pex_tar.is_file():
-            info["extracted_pex"] = _safe_extract_tar_gz(pex_tar, fetch_dir)
-            info["extracted_pex_dir"] = str(fetch_dir)
-            if "pex_sp" not in info and (fetch_dir / "pex.sp").is_file():
-                info["pex_sp"] = str((fetch_dir / "pex.sp").resolve())
+        _merge_seancer_info(info, _extract_seancer_payload_fields(f_payload))
+        _finalize_seancer_fetched_outputs(info, fetch_dir)
+        final_rc = f_res["returncode"]
+        final_payload = f_payload
     else:
-        _extract_seancer_output_metadata(info, None)
+        _finalize_seancer_fetched_outputs(info, None)
+
+    if str(info.get("job_kind") or job_kind).strip().lower().startswith("sim."):
+        return _apply_seancer_sim_guard(
+            job_kind=str(info.get("job_kind") or job_kind),
+            outer_returncode=final_rc,
+            payload=final_payload,
+            info=info,
+            sub_steps=sub_steps,
+            step_prefix=step_prefix,
+            strict_sim_exit=strict_sim_exit,
+        )
+
+    info["status"] = "verified"
+    info["ok"] = True
+    return "verified", info, sub_steps
+
+
+def _resume_seancer_job(
+    *,
+    seancer_bin: str,
+    handle: str,
+    job_kind: str,
+    cfg: dict[str, Any],
+    wait: str | None,
+    fetch_mode: str,
+    fetch_dir: Path,
+    cwd: Path,
+    step_prefix: str,
+    strict_sim_exit: bool = False,
+) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
+    """Resume an existing Seancer job handle (`wait`/`status` + `result`) with unified fail-closed guard."""
+    sub_steps: list[dict[str, Any]] = []
+    eff_wait = wait if wait is not None else (str(cfg.get("wait") or "").strip() or None)
+    if eff_wait:
+        poll_cmd = [seancer_bin, "--json", "wait", str(handle), "--timeout", eff_wait]
+        poll_step = f"{step_prefix}_seancer_wait"
+    else:
+        poll_cmd = [seancer_bin, "--json", "status", str(handle)]
+        poll_step = f"{step_prefix}_seancer_status"
+
+    p_res = run_cmd(poll_cmd, cwd=cwd, dry_run=False)
+    sub_steps.append({"step": poll_step, "returncode": p_res["returncode"], "cmd": poll_cmd})
+    p_payload = _parse_json_maybe(p_res["stdout"])
+    p_fields = _extract_seancer_payload_fields(p_payload)
+
+    info: dict[str, Any] = {
+        "backend": "seancer",
+        "resumed": True,
+        "job_kind": str(p_fields.get("kind") or job_kind),
+        "handle": p_fields.get("handle") or handle,
+        "task_id": p_fields.get("task_id") or (handle.rsplit("/", 1)[-1].strip() if "/" in handle else None),
+        "state": p_fields.get("state"),
+        "verdict": p_fields.get("verdict"),
+        "summary": p_fields.get("summary"),
+        "outputs": p_fields.get("outputs"),
+        "returncode": p_res["returncode"],
+    }
+
+    state_low = str(info.get("state") or "").strip().lower()
+    if p_res["returncode"] == 4 or state_low in ("queued", "running", "pending"):
+        info["status"] = "handoff"
+        info["ok"] = False
+        info["note"] = "Remote seancer job is still queued/running; resume again later with `--resume`."
+        return "handoff", info, sub_steps
+
+    verdict_low = str(info.get("verdict") or "").strip().lower()
+    poll_ok = (
+        p_res["returncode"] == 0
+        and isinstance(p_payload, dict)
+        and p_payload.get("ok") is True
+        and state_low in ("", "succeeded")
+        and verdict_low not in ("fail", "failed", "error", "not_compared")
+    )
+    if not poll_ok:
+        info["status"] = "failed"
+        info["ok"] = False
+        err_obj = p_payload.get("error") if isinstance(p_payload, dict) else None
+        if err_obj:
+            info["error"] = err_obj
+        elif state_low and state_low != "succeeded":
+            info["error"] = f"Fail-closed: resumed remote job state is {info.get('state')!r} (expected 'succeeded')."
+        else:
+            info["error"] = _snippet(p_res["stderr"] or p_res["stdout"]) or f"seancer exited with code {p_res['returncode']}"
+        if p_res["stdout"].strip():
+            sub_steps[-1]["stdout_snippet"] = _snippet(p_res["stdout"])
+        if p_res["stderr"].strip():
+            sub_steps[-1]["stderr_snippet"] = _snippet(p_res["stderr"])
+        return "failed", info, sub_steps
+
+    fetch_cmd = [
+        seancer_bin,
+        "--json",
+        "result",
+        str(info["handle"]),
+        "--fetch",
+        fetch_mode,
+    ]
+    if fetch_mode != "none":
+        fetch_dir.mkdir(parents=True, exist_ok=True)
+        fetch_cmd.extend(["-o", str(fetch_dir)])
+    f_res = run_cmd(fetch_cmd, cwd=cwd, dry_run=False)
+    sub_steps.append({"step": f"{step_prefix}_seancer_result", "returncode": f_res["returncode"], "cmd": fetch_cmd})
+    f_payload = _parse_json_maybe(f_res["stdout"])
+    if f_res["returncode"] == 4:
+        info["status"] = "handoff"
+        info["ok"] = False
+        info["note"] = "Remote seancer job is still queued/running; resume again later with `--resume`."
+        return "handoff", info, sub_steps
+    if f_res["returncode"] != 0 or not (isinstance(f_payload, dict) and f_payload.get("ok") is True):
+        info["status"] = "failed"
+        info["ok"] = False
+        info["returncode"] = f_res["returncode"]
+        err_obj = f_payload.get("error") if isinstance(f_payload, dict) else None
+        info["error"] = str(err_obj) if err_obj else (_snippet(f_res["stderr"] or f_res["stdout"]) or "seancer result fetch failed")
+        return "failed", info, sub_steps
+
+    _merge_seancer_info(info, _extract_seancer_payload_fields(f_payload))
+    if fetch_mode != "none":
+        info["fetched_dir"] = str(fetch_dir)
+        _finalize_seancer_fetched_outputs(info, fetch_dir)
+    else:
+        _finalize_seancer_fetched_outputs(info, None)
+
+    eff_kind = str(info.get("job_kind") or job_kind)
+    if eff_kind.strip().lower().startswith("sim."):
+        return _apply_seancer_sim_guard(
+            job_kind=eff_kind,
+            outer_returncode=f_res["returncode"],
+            payload=f_payload,
+            info=info,
+            sub_steps=sub_steps,
+            step_prefix=step_prefix,
+            strict_sim_exit=strict_sim_exit,
+        )
 
     info["status"] = "verified"
     info["ok"] = True
@@ -2698,17 +3172,202 @@ def _prepare_ngspice_scripts_dir(
     return prefix_dir
 
 
-def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefix: str | None) -> dict[str, Any]:
-    toa_bin = find_tool("toa", args.toa, prefix)
-    if not toa_bin:
-        raise RuntimeError("toa binary not found; install plain-analog/tools or pass --toa / --prefix.")
+def _apply_sim_remote_summary_fields(summary: dict[str, Any], s_status: str, s_info: dict[str, Any]) -> None:
+    """Propagate Seancer remote handle/task_id, teardown recovery warnings, and diagnostics onto summary."""
+    summary["remote"] = s_info
+    if s_info.get("job_kind"):
+        summary["job_kind"] = s_info["job_kind"]
+    if s_info.get("handle"):
+        summary["handle"] = s_info["handle"]
+    if s_info.get("task_id"):
+        summary["task_id"] = s_info["task_id"]
+    if s_info.get("fetched_dir"):
+        summary["fetched_dir"] = s_info["fetched_dir"]
+    if s_info.get("diagnostic_files"):
+        summary["diagnostic_files"] = list(s_info["diagnostic_files"])
+    if s_info.get("teardown_sigsegv_recovered"):
+        summary["teardown_sigsegv_recovered"] = True
+        if s_info.get("recovery_note"):
+            summary["recovery_note"] = str(s_info["recovery_note"])
+    if s_info.get("warnings"):
+        warns = list(summary.get("warnings") or [])
+        for w in s_info["warnings"]:
+            if w not in warns:
+                warns.append(w)
+        summary["warnings"] = warns
+    summary["status"] = s_status
+    summary["verified"] = s_status == "verified"
+    summary["ok"] = s_status == "verified"
+    if s_status == "failed" and s_info.get("error"):
+        summary["error"] = str(s_info["error"])
 
+
+def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefix: str | None) -> dict[str, Any]:
     lib_dir = (root / (args.lib or (project.get("paths") or {}).get("toa_lib") or "toa-lib")).resolve()
     pdk_dir = resolve_pdk_dir(root, project, args.pdk_path, prefix)
     pdk_pack_kind = resolve_pdk_pack_kind(pdk_dir)
     is_stub_pdk = pdk_pack_kind == "stub"
     sim_cfg = (project.get("execution") or {}).get("simulator") or {}
     backend = sim_cfg.get("backend", "ngspice")
+    strict_sim_exit = bool(
+        getattr(args, "strict_sim_exit", False)
+        or (
+            _parse_seancer_bool(sim_cfg.get("strict_sim_exit"), "execution.simulator.strict_sim_exit")
+            if sim_cfg.get("strict_sim_exit") is not None
+            else False
+        )
+    )
+
+    resume_arg = (getattr(args, "resume", None) or "").strip()
+    if resume_arg:
+        if backend != "seancer":
+            raise ValueError(
+                f"--resume requires execution.simulator.backend='seancer', got {backend!r}."
+            )
+        seancer_bin = find_tool(str(sim_cfg.get("command") or "seancer"), None, prefix)
+        if not seancer_bin:
+            raise RuntimeError("seancer binary not found on PATH or --prefix / PLAIN_ANALOG_HOME.")
+
+        cand_path = Path(resume_arg).expanduser()
+        prior_summary: dict[str, Any] | None = None
+        resume_handle: str | None = None
+        run_dir: Path
+        if cand_path.is_dir() or cand_path.is_file():
+            prior_file: Path | None = None
+            if cand_path.is_file():
+                prior_file = cand_path.resolve()
+                run_dir = prior_file.parent
+            else:
+                run_dir = cand_path.resolve()
+                for fname in ("evidence-summary.json", "summary.json"):
+                    f_cand = run_dir / fname
+                    if f_cand.is_file():
+                        prior_file = f_cand
+                        break
+            if prior_file is None:
+                raise ValueError(
+                    f"--resume directory {resume_arg!r} does not contain evidence-summary.json or summary.json."
+                )
+            parsed_prior = _parse_json_maybe(prior_file.read_text(encoding="utf-8"))
+            if not isinstance(parsed_prior, dict):
+                raise ValueError(f"--resume summary file {prior_file} is not valid JSON.")
+            prior_summary = parsed_prior
+            prior_remote = prior_summary.get("remote") if isinstance(prior_summary.get("remote"), dict) else {}
+            resume_handle = (
+                str(
+                    prior_summary.get("handle")
+                    or prior_remote.get("handle")
+                    or prior_summary.get("task_id")
+                    or prior_remote.get("task_id")
+                    or ""
+                ).strip()
+                or None
+            )
+            if not resume_handle:
+                raise ValueError(
+                    f"--resume summary {prior_file} does not contain a Seancer handle or task_id."
+                )
+        else:
+            resume_handle = resume_arg
+            run_dir = make_run_dir(root, project, "sim", args.run_id)
+
+        sim_dir = run_dir / "assemble"
+        run_json_path = sim_dir / "toa-run.json"
+        if run_json_path.is_file():
+            run_spec = json.loads(run_json_path.read_text(encoding="utf-8"))
+            sim_info = run_spec.get("simulator") or {}
+            results_rel = sim_info.get("results", "results")
+            results_dir = sim_dir / results_rel
+        else:
+            run_spec = {}
+            results_dir = run_dir / "results"
+        results_dir.mkdir(parents=True, exist_ok=True)
+
+        prior_remote = (
+            prior_summary.get("remote")
+            if isinstance(prior_summary, dict) and isinstance(prior_summary.get("remote"), dict)
+            else {}
+        )
+        job_kind = str(
+            (prior_summary.get("job_kind") if isinstance(prior_summary, dict) else None)
+            or prior_remote.get("job_kind")
+            or sim_cfg.get("job_type")
+            or "sim.spectre@1"
+        )
+        steps: list[dict[str, Any]] = []
+        s_status, s_info, s_steps = _resume_seancer_job(
+            seancer_bin=seancer_bin,
+            handle=resume_handle,
+            job_kind=job_kind,
+            cfg=sim_cfg,
+            wait=args.wait,
+            fetch_mode=args.fetch,
+            fetch_dir=results_dir,
+            cwd=run_dir,
+            step_prefix="sim",
+            strict_sim_exit=strict_sim_exit,
+        )
+        steps.extend(s_steps)
+        summary: dict[str, Any] = {
+            "schema": "plain-analog-evidence-summary/1",
+            "stage": "sim",
+            "status": s_status,
+            "verified": False,
+            "ok": False,
+            "dry_run": False,
+            "resumed": True,
+            "backend": backend,
+            "pdk_dir": str(pdk_dir) if pdk_dir else None,
+            "pdk_pack_kind": pdk_pack_kind,
+            "run_dir": str(run_dir),
+            "steps": steps,
+            "metrics": None,
+        }
+        _apply_sim_remote_summary_fields(summary, s_status, s_info)
+
+        analysis = run_spec.get("analysis") or {}
+        analysis_entry = analysis.get("entry")
+        if summary["status"] == "verified" and analysis_entry:
+            if not args.allow_analyze:
+                summary["analysis_skipped"] = (
+                    "Pass --allow-analyze after human review of analysis.entry (TOA Rule 3)."
+                )
+            else:
+                out_dir = run_dir / "analysis"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                an_cmd = [sys.executable, "-B", str(analysis_entry), str(results_dir), str(out_dir)]
+                an_cwd = sim_dir if sim_dir.is_dir() else run_dir
+                an_res = run_cmd(an_cmd, cwd=an_cwd, dry_run=False, env={"PYTHONDONTWRITEBYTECODE": "1"})
+                steps.append({"step": "analyze", "returncode": an_res["returncode"], "cmd": an_cmd})
+                if an_res["returncode"] != 0:
+                    summary["status"] = "failed"
+                    summary["verified"] = False
+                    summary["ok"] = False
+                    summary["error"] = an_res["stderr"] or an_res["stdout"]
+                else:
+                    metrics_file = out_dir / "metrics.json"
+                    if metrics_file.is_file():
+                        summary["metrics"] = json.loads(metrics_file.read_text(encoding="utf-8"))
+                    if getattr(args, "cleanup_raw", False):
+                        removed_archives: list[str] = []
+                        for arch in sorted(results_dir.glob("*.tar.gz")):
+                            if arch.is_file():
+                                arch.unlink()
+                                removed_archives.append(arch.name)
+                        if removed_archives:
+                            summary["cleaned_raw_archives"] = removed_archives
+
+        (run_dir / "evidence-summary.json").write_text(
+            json.dumps(summary, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
+        return summary
+
+    if not args.tpl:
+        raise ValueError("sim requires --tpl <object> unless --resume <handle|run_dir> is specified.")
+
+    toa_bin = find_tool("toa", args.toa, prefix)
+    if not toa_bin:
+        raise RuntimeError("toa binary not found; install plain-analog/tools or pass --toa / --prefix.")
 
     pex_ref: str | None = (getattr(args, "pex_ref", None) or "").strip() or None
     if not pex_ref and getattr(args, "pex_run", None):
@@ -2922,16 +3581,11 @@ def cmd_sim(args: argparse.Namespace, root: Path, project: dict[str, Any], prefi
             step_prefix="sim",
             min_budget_cpu_min=args.min_budget_cpu_min,
             skip_usage_check=bool(args.skip_usage_check),
+            strict_sim_exit=strict_sim_exit,
         )
         s_info["bundle"] = bundle_info
         steps.extend(s_steps)
-        summary["job_kind"] = job_kind
-        summary["remote"] = s_info
-        summary["status"] = s_status
-        summary["verified"] = s_status == "verified"
-        summary["ok"] = s_status == "verified"
-        if s_status == "failed" and s_info.get("error"):
-            summary["error"] = str(s_info["error"])
+        _apply_sim_remote_summary_fields(summary, s_status, s_info)
     elif backend in ("seancer", "custom"):
         handoff_path = run_dir / f"{backend}-sim-handoff.json"
         handoff: dict[str, Any] = {
@@ -5364,7 +6018,17 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="subcmd", required=True)
 
     p_sim = sub.add_parser("sim", help="Assemble and run a TOA tpl simulation.")
-    p_sim.add_argument("--tpl", required=True, help="TOA tpl object or draft name.")
+    p_sim.add_argument("--tpl", default=None, help="TOA tpl object or draft name (required unless --resume is set).")
+    p_sim.add_argument(
+        "--resume",
+        default=None,
+        help="Resume an existing Seancer simulation from a handle/task_id or prior run directory (reads evidence-summary.json).",
+    )
+    p_sim.add_argument(
+        "--strict-sim-exit",
+        action="store_true",
+        help="Require clean exit_code=0 / raw_exit_code=0 on Seancer sim (reject even waveform-verified Spectre teardown SIGSEGV recovery).",
+    )
     p_sim.add_argument("--test", default=None, help="Specific test name inside tpl.")
     p_sim.add_argument("--lib", default=None, help="TOA library directory (default: paths.toa_lib).")
     p_sim.add_argument("--run-id", default=None, help="Unique run ID under runs/.")

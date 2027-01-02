@@ -5076,6 +5076,325 @@ class TestRunFlow(unittest.TestCase):
             bad_out = json.loads(p_bad_mode.stdout)
             self.assertIn("expected 'c' or 'rc'", bad_out["error"])
 
+    def test_seancer_spectre_teardown_sigsegv_contract_direct_and_resumed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pa-ut-seancer-sigsegv-") as td:
+            tmp = Path(td)
+            root = tmp / "repo"
+            _make_minimal_repo(root)
+
+            analyze_py = tmp / "an_sigsegv.py"
+            _write_lf(
+                analyze_py,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        "out_dir = Path(sys.argv[2])",
+                        "out_dir.mkdir(parents=True, exist_ok=True)",
+                        "(out_dir / 'metrics.json').write_text(json.dumps({'dc_gain_db': 41.5}), encoding='utf-8')",
+                    ]
+                )
+                + "\n",
+            )
+
+            mock_toa_py = tmp / "mock_toa_sigsegv.py"
+            _write_lf(
+                mock_toa_py,
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        "out_dir = Path(args[args.index('-o') + 1])",
+                        "out_dir.mkdir(parents=True, exist_ok=True)",
+                        "(out_dir / 'input.scs').write_text('simulator lang=spectre\\n', encoding='utf-8')",
+                        "run_json = {",
+                        "  'top': 'input.scs',",
+                        "  'files': [{'path': 'input.scs'}],",
+                        "  'simulator': {'results': 'results', 'format': 'psfascii'},",
+                        f"  'analysis': {{'entry': {str(analyze_py)!r}}},",
+                        "  'conditions': {'models': [{'file': 'm.scs', 'section': 'tt'}], 'options': {'temp': 27}}",
+                        "}",
+                        "(out_dir / 'toa-run.json').write_text(json.dumps(run_json), encoding='utf-8')",
+                        "print(json.dumps({'kind': 'result', 'ok': True}))",
+                    ]
+                )
+                + "\n",
+            )
+            toa_shim = _make_shim(tmp / "bin", "toa", mock_toa_py)
+
+            mock_seancer_py = tmp / "mock_seancer_sigsegv.py"
+            _write_lf(
+                mock_seancer_py,
+                "\n".join(
+                    [
+                        "import io, json, os, sys, tarfile",
+                        "from pathlib import Path",
+                        "args = sys.argv[1:]",
+                        "fixture = json.loads(os.environ['MOCK_SEANCER_FIXTURE'])",
+                        "task_id = fixture.get('task_id', 'tsk_demo')",
+                        "handle = fixture.get('handle', f'srv:sim.spectre@1/{task_id}')",
+                        "summary = fixture.get('summary')",
+                        "state = fixture.get('state', 'succeeded')",
+                        "if 'usage' in args:",
+                        "    print(json.dumps({'ok': True, 'can_submit': True, 'balance': 500.0, 'cap': 1000.0}))",
+                        "    sys.exit(0)",
+                        "if 'run' in args:",
+                        "    if fixture.get('defer_run'):",
+                        "        print(json.dumps({'ok': True, 'handle': handle, 'task_id': task_id, 'state': 'running'}))",
+                        "        sys.exit(4)",
+                        "    print(json.dumps({'ok': True, 'handle': handle, 'task_id': task_id, 'state': state, 'verdict': 'none', 'summary': summary}))",
+                        "    sys.exit(int(fixture.get('outer_rc', 0)))",
+                        "if 'status' in args or 'wait' in args:",
+                        "    print(json.dumps({'ok': True, 'tasks': [{'handle': handle, 'task_id': task_id, 'kind': 'sim.spectre@1', 'state': state}]}))",
+                        "    sys.exit(int(fixture.get('poll_rc', 0)))",
+                        "if 'result' in args:",
+                        "    outputs = {}",
+                        "    if '-o' in args:",
+                        "        out_dir = Path(args[args.index('-o') + 1])",
+                        "        out_dir.mkdir(parents=True, exist_ok=True)",
+                        "        (out_dir / 'spectre.out').write_text('spectre diagnostic log\\n', encoding='utf-8')",
+                        "        with tarfile.open(out_dir / 'raw.tar.gz', 'w:gz') as tf:",
+                        "            data = b'waveform data\\n'",
+                        "            ti = tarfile.TarInfo('dcOp.dc')",
+                        "            ti.size = len(data)",
+                        "            tf.addfile(ti, io.BytesIO(data))",
+                        "        outputs = {'log': {'local': 'spectre.out'}, 'raw_archive': {'local': 'raw.tar.gz'}}",
+                        "    print(json.dumps({'ok': True, 'handle': handle, 'task_id': task_id, 'state': state, 'verdict': 'none', 'summary': summary, 'outputs': outputs}))",
+                        "    sys.exit(int(fixture.get('result_rc', 0)))",
+                        "print(json.dumps({'ok': True}))",
+                    ]
+                )
+                + "\n",
+            )
+            seancer_shim = _make_shim(tmp / "bin", "seancer", mock_seancer_py)
+
+            _write_lf(
+                root / "project.yaml",
+                "\n".join(
+                    [
+                        "schema: plain-analog-project/1",
+                        "name: seancer-sigsegv-test",
+                        "title: Seancer Spectre Teardown SIGSEGV Contract Test",
+                        "toolchain: {toa: '0.3.4', rnl: '0.7.1', laylark: '0.2.4'}",
+                        "pdk: {id: mock-ext, maturity: release, path: ''}",
+                        "execution:",
+                        f"  simulator: {{backend: seancer, command: {seancer_shim.as_posix()}, job_type: sim.spectre@1}}",
+                        "  drc: {backend: pa-verify, command: pa-verify}",
+                        "  lvs: {backend: pa-verify, command: pa-verify}",
+                        "  pex: {backend: pa-verify, command: pa-verify}",
+                        "paths: {toa_lib: toa-lib, runs: runs}",
+                    ]
+                )
+                + "\n",
+            )
+
+            def _run_direct(run_id: str, fixture: dict[str, Any], extra_args: list[str] | None = None) -> tuple[int, dict[str, Any]]:
+                cmd = [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--toa",
+                    str(toa_shim),
+                    "--json",
+                    "sim",
+                    "--tpl",
+                    "tpl_draft-demo",
+                    "--submit",
+                    "--allow-analyze",
+                    "--run-id",
+                    run_id,
+                    *(extra_args or []),
+                ]
+                with mock.patch.dict(os.environ, {"MOCK_SEANCER_FIXTURE": json.dumps(fixture)}, clear=False):
+                    proc = subprocess.run(cmd, capture_output=True, text=True)
+                return proc.returncode, json.loads(proc.stdout)
+
+            def _run_resumed_via_run_dir(
+                run_id: str, fixture: dict[str, Any], extra_args: list[str] | None = None
+            ) -> tuple[int, dict[str, Any]]:
+                deferred = dict(fixture, defer_run=True)
+                rc_init, out_init = _run_direct(run_id, deferred)
+                self.assertEqual(rc_init, 2, out_init)
+                self.assertEqual(out_init["status"], "handoff")
+                self.assertEqual(out_init["task_id"], fixture["task_id"])
+
+                cmd_res = [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--json",
+                    "sim",
+                    "--resume",
+                    out_init["run_dir"],
+                    "--allow-analyze",
+                    *(extra_args or []),
+                ]
+                with mock.patch.dict(os.environ, {"MOCK_SEANCER_FIXTURE": json.dumps(fixture)}, clear=False):
+                    proc = subprocess.run(cmd_res, capture_output=True, text=True)
+                return proc.returncode, json.loads(proc.stdout)
+
+            # Fixture 1: Clean completion -> PASS on direct & resumed
+            fix1 = {
+                "task_id": "tsk_fix1",
+                "state": "succeeded",
+                "summary": {
+                    "errors": 0,
+                    "exit_code": 0,
+                    "raw_exit_code": 0,
+                    "teardown_sigsegv": False,
+                },
+            }
+            for tag, runner in (("direct", _run_direct), ("resumed", _run_resumed_via_run_dir)):
+                rc, out = runner(f"ut-f1-{tag}", fix1)
+                self.assertEqual(rc, 0, f"Fixture 1 ({tag}): {out}")
+                self.assertEqual(out["status"], "verified")
+                self.assertTrue(out["verified"])
+                self.assertEqual(out["metrics"], {"dc_gain_db": 41.5})
+                self.assertFalse(out.get("teardown_sigsegv_recovered", False))
+                self.assertFalse(out.get("warnings"))
+
+            # Fixture 2: Waveform-verified teardown SIGSEGV -> PASS with explicit recovery marker;
+            # rejected when --strict-sim-exit is passed (direct & resumed)
+            fix2 = {
+                "task_id": "tsk_fix2",
+                "state": "succeeded",
+                "summary": {
+                    "errors": 0,
+                    "exit_code": 139,
+                    "raw_exit_code": 139,
+                    "teardown_sigsegv": True,
+                    "waveform_verified": True,
+                    "raw_files": 4,
+                },
+            }
+            for tag, runner, extra in (
+                ("direct", _run_direct, []),
+                ("resumed", _run_resumed_via_run_dir, ["--wait", "30s"]),
+            ):
+                rc, out = runner(f"ut-f2-{tag}", fix2, extra)
+                self.assertEqual(rc, 0, f"Fixture 2 ({tag}): {out}")
+                self.assertEqual(out["status"], "verified")
+                self.assertTrue(out["verified"])
+                self.assertTrue(out.get("teardown_sigsegv_recovered"))
+                self.assertIn("waveform_verified=true", out.get("recovery_note", ""))
+                self.assertIn("raw_files=4", out.get("recovery_note", ""))
+                self.assertTrue(any("teardown SIGSEGV" in w for w in (out.get("warnings") or [])))
+                self.assertTrue(any(s.get("step") == "sim_seancer_teardown_recovery" for s in out["steps"]))
+                self.assertEqual(out["metrics"], {"dc_gain_db": 41.5})
+
+                rc_strict, out_strict = runner(f"ut-f2-strict-{tag}", fix2, ["--strict-sim-exit"])
+                self.assertEqual(rc_strict, 1, f"Fixture 2 strict ({tag}): {out_strict}")
+                self.assertEqual(out_strict["status"], "failed")
+                self.assertFalse(out_strict["verified"])
+                self.assertIn("--strict-sim-exit", out_strict["error"])
+                self.assertEqual(out_strict["task_id"], "tsk_fix2")
+                self.assertTrue(any(p.endswith("spectre.out") and Path(p).is_file() for p in out_strict.get("diagnostic_files") or []))
+
+            # Fixture 3: teardown_sigsegv=True WITHOUT waveform_verified=True (missing AND False) -> FAIL-CLOSED
+            for sub_name, wv_patch in (("missing", {}), ("false", {"waveform_verified": False})):
+                fix3 = {
+                    "task_id": f"tsk_fix3_{sub_name}",
+                    "state": "succeeded",
+                    "summary": {
+                        "errors": 0,
+                        "exit_code": 139,
+                        "raw_exit_code": 139,
+                        "teardown_sigsegv": True,
+                        **wv_patch,
+                    },
+                }
+                for tag, runner in (("direct", _run_direct), ("resumed", _run_resumed_via_run_dir)):
+                    rc, out = runner(f"ut-f3-{sub_name}-{tag}", fix3, ["--cleanup-raw"])
+                    self.assertEqual(rc, 1, f"Fixture 3 {sub_name} ({tag}): {out}")
+                    self.assertEqual(out["status"], "failed")
+                    self.assertFalse(out["ok"])
+                    self.assertFalse(out["verified"])
+                    self.assertIsNone(out["metrics"])
+                    self.assertIn("waveform_verified=true", out["error"])
+                    self.assertEqual(out["task_id"], f"tsk_fix3_{sub_name}")
+                    # Diagnostic artifacts must be preserved untouched on disk
+                    diag = out.get("diagnostic_files") or []
+                    self.assertTrue(any(p.endswith("spectre.out") and Path(p).is_file() for p in diag), out)
+                    self.assertTrue((Path(out["fetched_dir"]) / "raw.tar.gz").is_file())
+
+            # Fixture 4: Non-zero inner raw_exit_code with outer rc=0 & state="succeeded" -> FAIL-CLOSED
+            for sub_name, summary_obj in (
+                ("rc1", {"errors": 0, "exit_code": 0, "raw_exit_code": 1, "teardown_sigsegv": False}),
+                ("rc139_unflagged", {"errors": 0, "exit_code": 139, "raw_exit_code": 139}),
+            ):
+                fix4 = {
+                    "task_id": f"tsk_fix4_{sub_name}",
+                    "state": "succeeded",
+                    "summary": summary_obj,
+                }
+                rc_d, out_d = _run_direct(f"ut-f4-{sub_name}-direct", fix4)
+                self.assertEqual(rc_d, 1, f"Fixture 4 {sub_name} (direct): {out_d}")
+                self.assertEqual(out_d["status"], "failed")
+                self.assertFalse(out_d["verified"])
+                self.assertEqual(out_d["task_id"], f"tsk_fix4_{sub_name}")
+                self.assertTrue(any(p.endswith("spectre.out") and Path(p).is_file() for p in out_d.get("diagnostic_files") or []))
+
+                # Also exercise direct handle resume (--resume <handle> without --tpl)
+                cmd_h = [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "run_flow.py"),
+                    "--root",
+                    str(root),
+                    "--json",
+                    "sim",
+                    "--resume",
+                    f"srv:sim.spectre@1/tsk_fix4_{sub_name}",
+                    "--run-id",
+                    f"ut-f4-{sub_name}-handle",
+                ]
+                with mock.patch.dict(os.environ, {"MOCK_SEANCER_FIXTURE": json.dumps(fix4)}, clear=False):
+                    p_h = subprocess.run(cmd_h, capture_output=True, text=True)
+                out_h = json.loads(p_h.stdout)
+                self.assertEqual(p_h.returncode, 1, f"Fixture 4 {sub_name} (resumed handle): {out_h}")
+                self.assertEqual(out_h["status"], "failed")
+                self.assertTrue(out_h.get("resumed"))
+                self.assertEqual(out_h["task_id"], f"tsk_fix4_{sub_name}")
+                self.assertTrue(any(p.endswith("spectre.out") and Path(p).is_file() for p in out_h.get("diagnostic_files") or []))
+
+            # Unit checks on remaining contract edge cases (-11, errors>0, bool/str errors, mismatched codes, non-Spectre)
+            ok_neg11 = run_flow._evaluate_seancer_sim_result(
+                job_kind="sim.spectre@1",
+                outer_returncode=0,
+                payload={"ok": True},
+                state="succeeded",
+                verdict="none",
+                summary={"errors": 0, "exit_code": -11, "raw_exit_code": 139, "teardown_sigsegv": True, "waveform_verified": True},
+            )
+            self.assertTrue(ok_neg11["ok"])
+            self.assertTrue(ok_neg11["teardown_sigsegv_recovered"])
+
+            for bad_kind, bad_state, bad_summary in (
+                ("sim.spectre@1", "succeeded", {"errors": 1, "exit_code": 0, "raw_exit_code": 0}),
+                ("sim.spectre@1", "succeeded", {"errors": 1, "exit_code": 139, "raw_exit_code": 139, "teardown_sigsegv": True, "waveform_verified": True}),
+                ("sim.spectre@1", "succeeded", {"errors": True, "exit_code": 0, "raw_exit_code": 0}),
+                ("sim.spectre@1", "succeeded", {"errors": "0", "exit_code": 0, "raw_exit_code": 0}),
+                ("sim.spectre@1", "succeeded", {"errors": 0, "exit_code": 0, "raw_exit_code": 139, "teardown_sigsegv": True, "waveform_verified": True}),
+                ("sim.spectre@1", "succeeded", {"errors": 0, "teardown_sigsegv": True, "waveform_verified": True}),
+                ("sim.spectre@1", "failed", {"errors": 0, "exit_code": 0, "raw_exit_code": 0}),
+                ("sim.ngspice@1", "succeeded", {"errors": 0, "exit_code": 139, "raw_exit_code": 139, "teardown_sigsegv": True, "waveform_verified": True}),
+            ):
+                res_bad = run_flow._evaluate_seancer_sim_result(
+                    job_kind=bad_kind,
+                    outer_returncode=0,
+                    payload={"ok": True},
+                    state=bad_state,
+                    verdict="none",
+                    summary=bad_summary,
+                )
+                self.assertFalse(res_bad["ok"], f"Expected fail-closed for {bad_kind}/{bad_state}/{bad_summary}")
+                self.assertEqual(res_bad["status"], "failed")
+
 
 if __name__ == "__main__":
     unittest.main()
