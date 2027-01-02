@@ -1,20 +1,20 @@
 kind: sim
-dut: ckt_91e786c2c219a94c85650ac70f0899eeba6e737c
+dut: ckt_eed5b14121559a5059219a5aeacc9a4e2024c7f1
 tbn: tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4
-test: ac_op/ss/nom
+test: ac_op/ff/nom
 conditions:
   parameters: {cload: 1.0e-12, ibias: 4.0e-5, vcm: 0.9, vdd: 1.8}
   options: {temp: 27}
   models:
-  - {file: models.lib, section: ss}
+  - {file: models.lib, section: ff}
 environment:
   simulator: {name: ngspice, version: '47', command: 'ngspice -b -r results/sim.raw input.sp'}
-  pdk: {process: mock180, release: '0.2.2'}
+  pdk: {process: mock180, release: '0.5.0'}
 metrics:
-  dc_gain_db: 43.7334
-  ugbw_hz: 4.28157e+7
-  phase_margin_deg: 81.872
-  idd_a: 3.715965e-5
-  vout_dc_v: 0.900963
+  dc_gain_db: 39.4789
+  ugbw_hz: 4.009967e+7
+  phase_margin_deg: 82.275
+  idd_a: 3.872606e-5
+  vout_dc_v: 0.901719
 evidence:
 - {path: evidence/ac_summary.json, format: json}

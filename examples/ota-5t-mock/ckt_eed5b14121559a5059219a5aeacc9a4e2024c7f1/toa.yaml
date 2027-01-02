@@ -8,4 +8,4 @@ dependencies:
   toa:
   - ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6
   file:
-  - {file: models.lib, match: ['Synthetic BSIM3v3.3 and geometry R/C']}
+  - {file: models.lib, match: ['Synthetic BSIM4.8.1 and passives from ted-team/openpdk']}

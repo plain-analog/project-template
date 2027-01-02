@@ -1,0 +1,3 @@
+{"toa": "source/2"}
+{"object": "ckt_eed5b14121559a5059219a5aeacc9a4e2024c7f1", "label": "ota-5t/ota-5t-91e786c2.g1", "dependencies": ["ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6"], "license": "MIT", "sources": [{"git": "https://github.com/plain-analog/project-template.git", "path": "examples/ota-5t-mock/ckt_eed5b14121559a5059219a5aeacc9a4e2024c7f1"}]}
+{"object": "ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6", "license": "MIT", "sources": [{"git": "https://github.com/plain-analog/project-template.git", "path": "examples/ota-5t-mock/ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6"}]}

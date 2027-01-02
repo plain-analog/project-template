@@ -1,0 +1,16 @@
+toa: 1
+type: evd
+title: Five-transistor OTA evidence (mock180, ac_op/tt/nom)
+description: Verified ngspice 47 open-loop AC and DC operating-point evidence at tt corner (27 C) on mock180 v0.5.0 (OpenPDK BSIM4.8.1).
+tags: [ota, evidence, ngspice, mock180, tt]
+license: MIT
+dependencies:
+  toa:
+  - ckt_eed5b14121559a5059219a5aeacc9a4e2024c7f1
+  - tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4
+  file:
+  - {file: models.lib, match: ['Synthetic BSIM4.8.1 and passives from ted-team/openpdk']}
+references:
+  toa:
+  - tpl_dbb9d4304c272893c24b467c6947d8bb9bdf6479
+  - lay_d80fcb77a85caa1f5519cebb726ee48bb996a495

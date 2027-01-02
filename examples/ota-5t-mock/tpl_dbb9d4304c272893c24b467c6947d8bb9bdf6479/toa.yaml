@@ -7,6 +7,6 @@ license: MIT
 dependencies:
   toa:
   - tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4
-  - ckt_91e786c2c219a94c85650ac70f0899eeba6e737c
+  - ckt_eed5b14121559a5059219a5aeacc9a4e2024c7f1
   file:
-  - {file: models.lib, match: ['Synthetic BSIM3v3.3 and geometry R/C']}
+  - {file: models.lib, match: ['Synthetic BSIM4.8.1 and passives from ted-team/openpdk']}

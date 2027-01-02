@@ -1,7 +1,7 @@
 configs:
   ac_op:
     tbn: tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4
-    dut: ckt_91e786c2c219a94c85650ac70f0899eeba6e737c
+    dut: ckt_eed5b14121559a5059219a5aeacc9a4e2024c7f1
     parameters: {vdd: 1.8, vcm: 0.9, ibias: 4.0e-5, cload: 1.0e-12}
     requirements:
       dc_gain_db: {min: 30.0}

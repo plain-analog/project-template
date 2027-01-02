@@ -1,5 +1,5 @@
 kind: sim
-dut: ckt_91e786c2c219a94c85650ac70f0899eeba6e737c
+dut: ckt_eed5b14121559a5059219a5aeacc9a4e2024c7f1
 tbn: tbn_54ae9d7d3a2327389146f0d499c24f7d6889d2e4
 test: ac_op/tt/nom
 conditions:
@@ -9,13 +9,13 @@ conditions:
   - {file: models.lib, section: tt}
 environment:
   simulator: {name: ngspice, version: '47', command: 'ngspice -b -r results/sim.raw input.sp'}
-  pdk: {process: mock180, release: '0.2.2'}
+  pdk: {process: mock180, release: '0.5.0'}
 metrics:
-  dc_gain_db: 43.7006
-  ugbw_hz: 4.807369e+7
-  phase_margin_deg: 82.397
-  idd_a: 3.883012e-5
-  vout_dc_v: 0.901443
+  dc_gain_db: 40.0311
+  ugbw_hz: 4.022817e+7
+  phase_margin_deg: 82.12
+  idd_a: 3.853495e-5
+  vout_dc_v: 0.901289
 evidence:
 - {path: evidence/ac_summary.json, format: json}
 - {path: evidence/physical_signoff.json, format: json}

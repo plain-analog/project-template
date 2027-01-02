@@ -3,9 +3,9 @@ language: laylark_0_2
 uses:
   pdk: lay_d9a871c2c6b700746f41b89b8e07bf884bcaf3aa
 cells:
-  main.lyk:ota_5t: {tech: Tech, ifc: ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6, ckt: ckt_91e786c2c219a94c85650ac70f0899eeba6e737c}
+  main.lyk:ota_5t: {tech: Tech, ifc: ifc_21cf1240c1bc6dc6a1df32c5a24e9cab84c349b6, ckt: ckt_eed5b14121559a5059219a5aeacc9a4e2024c7f1}
 entries:
-  main.lyk:main: {tech: Tech, netlists: {sch: ckt_91e786c2c219a94c85650ac70f0899eeba6e737c}}
+  main.lyk:main: {tech: Tech, netlists: {sch: ckt_eed5b14121559a5059219a5aeacc9a4e2024c7f1}}
 techmap:
   Devices: {abstract: true, source: {object: lay_d9a871c2c6b700746f41b89b8e07bf884bcaf3aa, path: devices.lyk}, bases: [BaseTech]}
   Tech: {abstract: false, source: {object: lay_d9a871c2c6b700746f41b89b8e07bf884bcaf3aa, path: tech.lyk}, bases: [Devices]}

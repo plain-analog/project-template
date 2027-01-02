@@ -843,8 +843,10 @@ class TestCheckProject(unittest.TestCase):
         self.assertEqual(len(objs), 9)
         for required_obj in (
             "lay_d9a871c2c6b700746f41b89b8e07bf884bcaf3aa",
-            "lay_08e772c6fc086425c2ac0e9867dbf0ba0066c8cb",
-            "evd_7fd040c2660d0fb30a24b6fedc86c71f0da166d6",
+            "ckt_eed5b14121559a5059219a5aeacc9a4e2024c7f1",
+            "lay_d80fcb77a85caa1f5519cebb726ee48bb996a495",
+            "tpl_dbb9d4304c272893c24b467c6947d8bb9bdf6479",
+            "evd_68469b73f9aba6e0505677f80d10ed9a0212f700",
         ):
             self.assertIn(required_obj, objs)
             self.assertTrue(objs[required_obj].get("latest"))
